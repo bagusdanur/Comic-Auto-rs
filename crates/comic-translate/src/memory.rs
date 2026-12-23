@@ -418,9 +418,33 @@ impl ChapterContext {
         if self.recent.is_empty() {
             return String::new();
         }
-        let mut out = String::from("Previous page dialogue context (keep tone, names & continuity):\n");
-        for entry in self.recent.iter().rev().take(12).rev() {
+        let mut out = String::from(
+            "Previous strip dialogue context (keep tone, speaker continuity & names — DO NOT re-translate these):\n",
+        );
+        for entry in self.recent.iter().rev().take(10).rev() {
             out.push_str(&format!("- \"{}\" => \"{}\"\n", entry.source, entry.translation));
+        }
+        if let Some(last) = self.recent.last() {
+            let src_trim = last.source.trim();
+            let dst_trim = last.translation.trim();
+            let unfinished = src_trim.ends_with("...")
+                || src_trim.ends_with(',')
+                || src_trim.ends_with('-')
+                || src_trim.ends_with('—')
+                || dst_trim.ends_with("...")
+                || (!src_trim.is_empty()
+                    && !src_trim.ends_with('.')
+                    && !src_trim.ends_with('!')
+                    && !src_trim.ends_with('?')
+                    && !src_trim.ends_with('"')
+                    && !src_trim.ends_with('\'')
+                    && src_trim.split_whitespace().count() >= 3);
+            if unfinished {
+                out.push_str(&format!(
+                    "CARRYOVER NOTE: The final bubble of the previous strip (\"{}\" => \"{}\") appears to be a split/unfinished sentence. If the opening bubble(s) of this strip continue that clause, translate them as a smooth, natural Indonesian continuation.\n",
+                    src_trim, dst_trim
+                ));
+            }
         }
         out
     }
@@ -638,5 +662,20 @@ mod tests {
         assert!(prompt.contains("Adik -> Kakak [kakak laki-laki]: panggil \"Kak\""));
         assert!(prompt.contains("Docheol => Kak Docheol"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_carryover_flags_unfinished_trailing_clause() {
+        let mut ctx = ChapterContext::default();
+        ctx.push_pairs(vec![(
+            "BECAUSE KILLING YOU WITH MY OWN HANDS...".into(),
+            "KARENA MEMBUNUHMU DENGAN TANGANKU SENDIRI...".into(),
+        )]);
+        let block = ctx.prompt_block();
+        assert!(block.contains("CARRYOVER NOTE"), "expected carryover cue: {block}");
+
+        let mut finished = ChapterContext::default();
+        finished.push_pairs(vec![("I am done.".into(), "Aku sudah selesai.".into())]);
+        assert!(!finished.prompt_block().contains("CARRYOVER NOTE"));
     }
 }

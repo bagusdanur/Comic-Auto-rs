@@ -28,6 +28,30 @@ struct PrefetchedPage {
     ocr_seconds: f64,
 }
 
+struct TranslatedPageWork {
+    input_path: PathBuf,
+    output_path: PathBuf,
+    page_meta_dir: PathBuf,
+    source_img: RgbImage,
+    ocr_result: comic_core::OcrResult,
+    neural_text_mask: Option<image::GrayImage>,
+    ocr_seconds: f64,
+    groups: Vec<DialogueGroup>,
+    durations: HashMap<String, f64>,
+    total_started: Instant,
+    stamp_logo: bool,
+    passthrough: bool,
+}
+
+struct PendingRender {
+    out_filename: String,
+    out_png: PathBuf,
+    page_meta: PathBuf,
+    handle: tokio::task::JoinHandle<
+        Result<(PipelineStatus, Vec<DialogueGroup>, Vec<comic_core::TypesetGroupReport>)>,
+    >,
+}
+
 pub struct PipelineRuntime {
     pub cfg: AppConfig,
     pub db: Database,
@@ -168,9 +192,11 @@ impl PipelineRuntime {
         .await
     }
 
-    /// Continue page pipeline from a prefetched `(source_img, ocr_result)` pair.
+    /// Stage 2–3: Grouping, credit-band promo filtering, Vision speaker context & sequential LLM translation.
+    /// Produces a self-contained `TranslatedPageWork` ready to be rendered on a background CPU thread
+    /// while the next page immediately begins its network-bound LLM translation.
     #[allow(clippy::too_many_arguments)]
-    async fn process_prefetched_page(
+    async fn translate_prefetched_page(
         &self,
         input_path: &Path,
         output_path: &Path,
@@ -185,7 +211,7 @@ impl PipelineRuntime {
         chapter_label: Option<&str>,
         min_y: i32,
         stamp_logo: bool,
-    ) -> Result<(PipelineStatus, Vec<DialogueGroup>, Vec<comic_core::TypesetGroupReport>)> {
+    ) -> Result<TranslatedPageWork> {
         let total_started = Instant::now();
         std::fs::create_dir_all(page_meta_dir)?;
         if let Some(parent) = output_path.parent() {
@@ -204,7 +230,6 @@ impl PipelineRuntime {
             .unwrap_or_else(|_| self.cfg.inpaint_backend.clone());
         self.clean
             .set_preferred_backend(InpaintBackend::from_str_lossy(&inpaint_pref));
-        let (w, h) = source_img.dimensions();
         let mut durations = HashMap::new();
         durations.insert("OCR".into(), ocr_seconds);
         std::fs::write(
@@ -225,7 +250,7 @@ impl PipelineRuntime {
 
         // Mark any group falling inside a detected full-width raw intro/outro credit card
         // (or publisher credit strip above the outro) as promo so we never waste LLM calls
-        // translating scanlator warning/credit banners that will be replaced with Ryukomik branding.
+        // translating scanlator warning/credit banners that will be cropped/replaced.
         let credit_bands = detect_credit_card_bands(&source_img, &ocr_result);
         for g in &mut groups {
             let gy = g.bbox.y.max(0) as u32;
@@ -240,60 +265,22 @@ impl PipelineRuntime {
             }
         }
 
-        // Passthrough shortcut if page has no translatable dialogue (artwork-only or promo-only)
         let has_dialogue = groups.iter().any(|g| !g.is_promo);
         if !has_dialogue {
-            let mut out_img = source_img.clone();
-            let banner_path = self.cfg.root_dir.join("assets/branding/banner.png");
-            let mut logo_cfg = LogoStampConfig::from(&self.cfg);
-            if !stamp_logo {
-                logo_cfg.enabled = false;
-            }
-            let mut inpaint_cb = |im: &mut RgbImage, rect: comic_core::BBox, bounds: comic_core::BBox| {
-                self.clean
-                    .inpaint_rect_within_bounds(im, rect, bounds)
-                    .unwrap_or(false)
-            };
-            let _brand_report = apply_full_page_branding_with_inpaint(
-                &mut out_img,
-                &ocr_result,
-                &logo_cfg,
-                &banner_path,
-                Some(&mut inpaint_cb),
-            );
-            out_img.save(page_meta_dir.join("cleaned.png"))?;
-            out_img.save(output_path)?;
-
-            let promo_only = is_promo_only_page(&ocr_result);
-            let status = PipelineStatus {
-                status: "COMPLETED".into(),
-                stage: "DONE".into(),
-                input: input_path.to_string_lossy().to_string(),
-                output: output_path.to_string_lossy().to_string(),
-                job_dir: page_meta_dir.to_string_lossy().to_string(),
+            return Ok(TranslatedPageWork {
+                input_path: input_path.to_path_buf(),
+                output_path: output_path.to_path_buf(),
+                page_meta_dir: page_meta_dir.to_path_buf(),
+                source_img,
+                ocr_result,
+                neural_text_mask,
+                ocr_seconds,
+                groups,
                 durations,
-                seconds: round2(total_started.elapsed().as_secs_f64() + ocr_seconds),
-                dimensions: [out_img.width(), out_img.height()],
-                ocr_regions: ocr_result.region_count,
-                translated_groups: 0,
-                review_ids: vec![],
-                peak_rss_mb: ocr_result.peak_rss_mb,
-                pipeline_engine: "rust-v5".into(),
-                layout_engine: "v5".into(),
-                hybrid_mode: self.clean.active_inpaint_mode_label().into(),
+                total_started,
+                stamp_logo,
                 passthrough: true,
-                passthrough_reason: Some(if promo_only {
-                    "SOURCE_PROMO_ONLY".into()
-                } else {
-                    "NO_SAFE_DIALOGUE_PASSTHROUGH".into()
-                }),
-                error: None,
-            };
-            std::fs::write(
-                page_meta_dir.join("pipeline-status.json"),
-                serde_json::to_string_pretty(&status)?,
-            )?;
-            return Ok((status, vec![], vec![]));
+            });
         }
 
         // Stage 3: Lightweight Vision Speaker Context (only when page has Kakak/Adik kinship terms) + Async LLM Translation
@@ -345,6 +332,98 @@ impl PipelineRuntime {
             page_meta_dir.join("translations.json"),
             serde_json::to_string_pretty(&tl_res)?,
         )?;
+
+        Ok(TranslatedPageWork {
+            input_path: input_path.to_path_buf(),
+            output_path: output_path.to_path_buf(),
+            page_meta_dir: page_meta_dir.to_path_buf(),
+            source_img,
+            ocr_result,
+            neural_text_mask,
+            ocr_seconds,
+            groups,
+            durations,
+            total_started,
+            stamp_logo,
+            passthrough: false,
+        })
+    }
+
+    /// Stage 4–8 (CPU-bound): Surface analysis, MI-GAN/LaMa cleaning, Typesetting v5,
+    /// Branding/Cropping, Quality V2 validation, and PNG persistence.
+    fn render_translated_page(
+        &self,
+        work: TranslatedPageWork,
+    ) -> Result<(PipelineStatus, Vec<DialogueGroup>, Vec<comic_core::TypesetGroupReport>)> {
+        let TranslatedPageWork {
+            input_path,
+            output_path,
+            page_meta_dir,
+            source_img,
+            ocr_result,
+            neural_text_mask,
+            ocr_seconds,
+            mut groups,
+            mut durations,
+            total_started,
+            stamp_logo,
+            passthrough,
+        } = work;
+        let (w, h) = source_img.dimensions();
+
+        if passthrough {
+            let mut out_img = source_img;
+            let banner_path = self.cfg.root_dir.join("assets/branding/banner.png");
+            let mut logo_cfg = LogoStampConfig::from(&self.cfg);
+            if !stamp_logo {
+                logo_cfg.enabled = false;
+            }
+            let mut inpaint_cb = |im: &mut RgbImage, rect: comic_core::BBox, bounds: comic_core::BBox| {
+                self.clean
+                    .inpaint_rect_within_bounds(im, rect, bounds)
+                    .unwrap_or(false)
+            };
+            let _brand_report = apply_full_page_branding_with_inpaint(
+                &mut out_img,
+                &ocr_result,
+                &logo_cfg,
+                &banner_path,
+                Some(&mut inpaint_cb),
+            );
+            out_img.save(page_meta_dir.join("cleaned.png"))?;
+            out_img.save(&output_path)?;
+
+            let promo_only = is_promo_only_page(&ocr_result);
+            let status = PipelineStatus {
+                status: "COMPLETED".into(),
+                stage: "DONE".into(),
+                input: input_path.to_string_lossy().to_string(),
+                output: output_path.to_string_lossy().to_string(),
+                job_dir: page_meta_dir.to_string_lossy().to_string(),
+                durations,
+                seconds: round2(total_started.elapsed().as_secs_f64() + ocr_seconds),
+                dimensions: [out_img.width(), out_img.height()],
+                ocr_regions: ocr_result.region_count,
+                translated_groups: 0,
+                review_ids: vec![],
+                peak_rss_mb: ocr_result.peak_rss_mb,
+                pipeline_engine: "rust-v5".into(),
+                layout_engine: "v5".into(),
+                hybrid_mode: self.clean.active_inpaint_mode_label().into(),
+                passthrough: true,
+                passthrough_reason: Some(if promo_only {
+                    "SOURCE_PROMO_ONLY".into()
+                } else {
+                    "NO_SAFE_DIALOGUE_PASSTHROUGH".into()
+                }),
+                error: None,
+            };
+            std::fs::write(
+                page_meta_dir.join("pipeline-status.json"),
+                serde_json::to_string_pretty(&status)?,
+            )?;
+            return Ok((status, vec![], vec![]));
+        }
 
         // Stage 4: Surface Analysis V2 (in-memory)
         let t0 = Instant::now();
@@ -462,7 +541,7 @@ impl PipelineRuntime {
                 [out_w, out_h]
             ));
         }
-        typeset_img.save(output_path)?;
+        typeset_img.save(&output_path)?;
 
         let mut review_ids: Vec<String> = typeset_report
             .results
@@ -509,6 +588,44 @@ impl PipelineRuntime {
         )?;
 
         Ok((status, groups, typeset_report.results))
+    }
+
+    /// Continue page pipeline from a prefetched `(source_img, ocr_result)` pair (single-page sync helper).
+    #[allow(clippy::too_many_arguments)]
+    async fn process_prefetched_page(
+        &self,
+        input_path: &Path,
+        output_path: &Path,
+        page_meta_dir: &Path,
+        prefetched: PrefetchedPage,
+        provider: ProviderKind,
+        model_override: Option<&str>,
+        fallback_override: Option<&[String]>,
+        memory: &ComicMemory,
+        glossary: &HashMap<String, String>,
+        chapter_context: &mut ChapterContext,
+        chapter_label: Option<&str>,
+        min_y: i32,
+        stamp_logo: bool,
+    ) -> Result<(PipelineStatus, Vec<DialogueGroup>, Vec<comic_core::TypesetGroupReport>)> {
+        let work = self
+            .translate_prefetched_page(
+                input_path,
+                output_path,
+                page_meta_dir,
+                prefetched,
+                provider,
+                model_override,
+                fallback_override,
+                memory,
+                glossary,
+                chapter_context,
+                chapter_label,
+                min_y,
+                stamp_logo,
+            )
+            .await?;
+        self.render_translated_page(work)
     }
 
     /// Process a queued job end-to-end (handles both normal translation jobs and `clean_only` jobs).
@@ -611,11 +728,15 @@ impl PipelineRuntime {
         let mut chapter_dialogue_pairs: Vec<(String, String)> = Vec::new();
         let mut total_reviews = 0i64;
         let mut next_ocr: Option<tokio::task::JoinHandle<Result<PrefetchedPage>>> = None;
+        let mut pending_render: Option<PendingRender> = None;
 
         for (idx, page_path) in source_pages.iter().enumerate() {
             if self.db.is_job_cancelled(&job.id)? {
                 if let Some(handle) = next_ocr.take() {
                     handle.abort();
+                }
+                if let Some(pr) = pending_render.take() {
+                    pr.handle.abort();
                 }
                 info!(job_id = %job.id, "Job cancelled mid-flight");
                 return Ok(());
@@ -640,7 +761,7 @@ impl PipelineRuntime {
                 (base_progress + 0.05).min(0.95),
             )?;
 
-            // Collect prefetched OCR for current page (or run it on blocking pool for page 1)
+            // 1. Collect prefetched OCR for current page (or run on blocking pool for page 1)
             let prefetched = if let Some(handle) = next_ocr.take() {
                 handle
                     .await
@@ -653,7 +774,8 @@ impl PipelineRuntime {
                     .map_err(|e| anyhow!("OCR task failed: {e}"))??
             };
 
-            // Prefetch OCR for page N+1 on CPU while page N waits on network-bound LLM calls.
+            // 2. Immediately prefetch OCR for page N+1 on CPU while page N runs network LLM
+            //    and page N-1 finishes Clean/MI-GAN/Typeset/Branding in the background!
             if idx + 1 < total_pages {
                 let rt = Arc::clone(self);
                 let next_path = source_pages[idx + 1].clone();
@@ -666,8 +788,9 @@ impl PipelineRuntime {
             // watermark only on a sparse cadence (strips 1, 4, 7, 10...) to avoid logo spam.
             let stamp_logo = page_num == 1 || page_num % 3 == 1;
 
-            let page_res = self
-                .process_prefetched_page(
+            // 3. Run sequential LLM translation for page N (overlaps with page N-1 CPU render!)
+            let translated_res = self
+                .translate_prefetched_page(
                     page_path,
                     &out_png,
                     &page_meta,
@@ -683,104 +806,152 @@ impl PipelineRuntime {
                     stamp_logo,
                 )
                 .await;
-            let (status, groups, ts_results) = match page_res {
-                Ok(val) => val,
+            let work = match translated_res {
+                Ok(w) => w,
                 Err(err) => {
                     if let Some(handle) = next_ocr.take() {
                         handle.abort();
+                    }
+                    if let Some(pr) = pending_render.take() {
+                        pr.handle.abort();
                     }
                     return Err(err);
                 }
             };
             chapter_ctx.save(&ctx_path);
 
-            for g in &groups {
+            for g in &work.groups {
                 if !g.is_promo && !g.translation.trim().is_empty() {
                     chapter_dialogue_pairs.push((g.text.clone(), g.translation.clone()));
                 }
             }
 
-            let page_review_count = status.review_ids.len() as i64;
-            total_reviews += page_review_count;
+            // 4. Drain previous page's background render (keeps DB order exact & bounds RAM to 1 strip)
+            if let Some(prev) = pending_render.take() {
+                let (status, groups, ts_results) = prev
+                    .handle
+                    .await
+                    .map_err(|e| anyhow!("Page render task failed: {e}"))??;
+                total_reviews += status.review_ids.len() as i64;
+                self.db.persist_page_result(
+                    &job.id,
+                    &prev.out_filename,
+                    status.dimensions[0],
+                    status.dimensions[1],
+                    &status.status,
+                    &prev.out_png,
+                    &prev.page_meta,
+                    &groups,
+                    &ts_results,
+                )?;
+                rendered_pages.push(prev.out_png);
+            }
 
+            // 5. Spawn CPU render for page N so page N+1 can immediately start LLM translation!
+            let rt_render = Arc::clone(self);
+            let render_handle =
+                tokio::task::spawn_blocking(move || rt_render.render_translated_page(work));
+            pending_render = Some(PendingRender {
+                out_filename,
+                out_png,
+                page_meta,
+                handle: render_handle,
+            });
+        }
+
+        // Drain final page's background render
+        if let Some(last) = pending_render.take() {
+            let (status, groups, ts_results) = last
+                .handle
+                .await
+                .map_err(|e| anyhow!("Final page render task failed: {e}"))??;
+            total_reviews += status.review_ids.len() as i64;
             self.db.persist_page_result(
                 &job.id,
-                &out_filename,
+                &last.out_filename,
                 status.dimensions[0],
                 status.dimensions[1],
                 &status.status,
-                &out_png,
-                &page_meta,
+                &last.out_png,
+                &last.page_meta,
                 &groups,
                 &ts_results,
             )?;
-            rendered_pages.push(out_png);
+            rendered_pages.push(last.out_png);
         }
 
-        // Best-effort automatic per-comic memory learning across chapters
-        // (persists new terminology, directed Kakak/Adik relationships, and chapter summary
-        // without ever overwriting existing user-locked rules).
-        if !title_slug.is_empty()
-            && title_slug != "tanpa-judul"
-            && !chapter_dialogue_pairs.is_empty()
-        {
-            let comic_title = job
-                .options
-                .get("comic_title")
-                .or_else(|| job.options.get("title"))
-                .and_then(|v| v.as_str())
-                .unwrap_or(title_slug);
-            let ch_str = chapter_label.unwrap_or("1");
-            if let Ok(learned) = self
-                .translator
-                .extract_chapter_memory_update(
-                    comic_title,
-                    ch_str,
-                    &chapter_dialogue_pairs,
-                    &memory,
-                    provider,
-                    model_override.as_deref(),
-                    fallback_slice,
-                )
-                .await
-            {
-                let mut updated_mem = ComicMemory::load_for_slug(&self.cfg.memory_dir, title_slug);
-                updated_mem.merge_learned_chapter(
-                    ch_str,
-                    learned.terminology,
-                    learned.relationships,
-                    learned.summary,
-                    comic_core::now_unix_f64(),
-                );
-                if let Err(err) = updated_mem.save_for_slug(&self.cfg.memory_dir, title_slug) {
-                    tracing::warn!(slug = title_slug, error = %err, "Failed to save updated comic memory");
-                } else {
-                    info!(
-                        slug = title_slug,
-                        chapter = ch_str,
-                        terms = updated_mem.terminology.len(),
-                        rels = updated_mem.relationships.len(),
-                        "Updated persistent comic memory after chapter"
-                    );
-                }
-            }
-        }
-
-        // Export chapter ZIP archive (if output_path ends with .zip)
+        // Run final Chapter WebP ZIP export (CPU) in parallel with Memory Learning (network LLM)!
         self.db.update_job_progress(&job.id, "EXPORT", 0.96)?;
         let final_out = PathBuf::from(&job.output_path);
-        if final_out
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-        {
-            build_chapter_webp_archive(&rendered_pages, &HashMap::new(), &final_out)?;
-        } else if let Some(first) = rendered_pages.first() {
-            if let Some(parent) = final_out.parent() {
-                std::fs::create_dir_all(parent)?;
+        let pages_for_export = rendered_pages.clone();
+        let export_out = final_out.clone();
+        let export_fut = tokio::task::spawn_blocking(move || -> Result<()> {
+            if export_out
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+            {
+                build_chapter_webp_archive(&pages_for_export, &HashMap::new(), &export_out)?;
+            } else if let Some(first) = pages_for_export.first() {
+                if let Some(parent) = export_out.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(first, &export_out)?;
             }
-            std::fs::copy(first, &final_out)?;
-        }
+            Ok(())
+        });
+
+        let memory_fut = async {
+            if !title_slug.is_empty()
+                && title_slug != "tanpa-judul"
+                && !chapter_dialogue_pairs.is_empty()
+            {
+                let comic_title = job
+                    .options
+                    .get("comic_title")
+                    .or_else(|| job.options.get("title"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(title_slug);
+                let ch_str = chapter_label.unwrap_or("1");
+                if let Ok(learned) = self
+                    .translator
+                    .extract_chapter_memory_update(
+                        comic_title,
+                        ch_str,
+                        &chapter_dialogue_pairs,
+                        &memory,
+                        provider,
+                        model_override.as_deref(),
+                        fallback_slice,
+                    )
+                    .await
+                {
+                    let mut updated_mem =
+                        ComicMemory::load_for_slug(&self.cfg.memory_dir, title_slug);
+                    updated_mem.merge_learned_chapter(
+                        ch_str,
+                        learned.terminology,
+                        learned.relationships,
+                        learned.summary,
+                        comic_core::now_unix_f64(),
+                    );
+                    if let Err(err) = updated_mem.save_for_slug(&self.cfg.memory_dir, title_slug) {
+                        tracing::warn!(slug = title_slug, error = %err, "Failed to save updated comic memory");
+                    } else {
+                        info!(
+                            slug = title_slug,
+                            chapter = ch_str,
+                            terms = updated_mem.terminology.len(),
+                            rels = updated_mem.relationships.len(),
+                            "Updated persistent comic memory after chapter"
+                        );
+                    }
+                }
+            }
+        };
+
+        let (export_join_res, _) = tokio::join!(export_fut, memory_fut);
+        export_join_res.map_err(|e| anyhow!("Export ZIP task failed: {e}"))??;
 
         let final_status = if total_reviews > 0 {
             "REVIEW"

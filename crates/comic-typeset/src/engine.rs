@@ -219,15 +219,41 @@ impl TypesetEngine {
 
             let colors = extract_source_colors(reference, group.bbox, surface);
 
-            let fitted = fit_text_in_box(
-                &self.font_roman,
-                &display_text,
-                layout_box.width as f32,
-                layout_box.height as f32,
-                min_fs,
-                max_fs,
-                self.cfg.line_spacing_ratio,
-            );
+            // Anchor: plateau vertical-band center when enclosed, otherwise group center
+            let (anchor_cx, anchor_cy) = if surface.is_enclosed {
+                vertical_band_center(surface.interior_bbox, surface.interior_mask.as_deref())
+            } else {
+                (layout_box.center_x() as f32, layout_box.center_y() as f32)
+            };
+
+            let contour_fit = if surface.is_enclosed {
+                surface.interior_mask.as_deref().and_then(|mask| {
+                    crate::layout::fit_text_in_bubble_contour(
+                        &self.font_roman,
+                        &display_text,
+                        surface.interior_bbox,
+                        mask,
+                        anchor_cy,
+                        min_fs,
+                        max_fs,
+                        self.cfg.line_spacing_ratio,
+                    )
+                })
+            } else {
+                None
+            };
+
+            let fitted = contour_fit.or_else(|| {
+                fit_text_in_box(
+                    &self.font_roman,
+                    &display_text,
+                    layout_box.width as f32,
+                    layout_box.height as f32,
+                    min_fs,
+                    max_fs,
+                    self.cfg.line_spacing_ratio,
+                )
+            });
 
             let Some(layout) = fitted else {
                 // Production decision: NEVER crush text to unreadable dust or leave bubble empty.
@@ -248,13 +274,6 @@ impl TypesetEngine {
                     editor_line_spacing: self.cfg.line_spacing_ratio,
                 });
                 continue;
-            };
-
-            // Anchor: plateau vertical-band center when enclosed, otherwise group center
-            let (anchor_cx, anchor_cy) = if surface.is_enclosed {
-                vertical_band_center(surface.interior_bbox, surface.interior_mask.as_deref())
-            } else {
-                (layout_box.center_x() as f32, layout_box.center_y() as f32)
             };
 
             let clip_box = if surface.is_enclosed {
@@ -302,6 +321,7 @@ impl TypesetEngine {
                 layout.total_height,
                 anchor_cx,
                 anchor_cy,
+                layout.line_centers_x.as_deref(),
                 layout_box,
                 TextAlign::Center,
                 colors.text_rgb,
@@ -399,6 +419,7 @@ impl TypesetEngine {
                 total_h,
                 target_box.center_x() as f32,
                 target_box.center_y() as f32,
+                None,
                 target_box,
                 params.alignment,
                 params.text_color,
@@ -441,6 +462,7 @@ fn draw_fitted_lines(
     total_height: f32,
     anchor_cx: f32,
     anchor_cy: f32,
+    line_centers_x: Option<&[f32]>,
     layout_box: BBox,
     alignment: TextAlign,
     text_rgb: [u8; 3],
@@ -485,7 +507,10 @@ fn draw_fitted_lines(
                 TextAlign::Left => layout_box.x as f32,
                 TextAlign::Right => layout_box.right() as f32 - line_w,
                 TextAlign::Center => {
-                    let ideal = anchor_cx - line_w * 0.5;
+                    let cx = line_centers_x
+                        .and_then(|cs| cs.get(line_idx).copied())
+                        .unwrap_or(anchor_cx);
+                    let ideal = cx - line_w * 0.5;
                     let min_x = layout_box.x as f32;
                     let max_x = (layout_box.right() as f32 - line_w).max(min_x);
                     ideal.clamp(min_x, max_x)
