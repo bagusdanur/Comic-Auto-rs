@@ -153,6 +153,9 @@
 			apiFetch<Job[]>('/jobs?limit=40')
 				.then((j) => (jobs = j))
 				.catch(() => {});
+			apiFetch<Comic[]>('/comics')
+				.then((c) => (comics = c))
+				.catch(() => {});
 		}, 4000);
 		return () => clearInterval(timer);
 	});

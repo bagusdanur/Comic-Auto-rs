@@ -419,20 +419,80 @@ fn slug_match_key(s: &str) -> String {
         .collect()
 }
 
-async fn get_comics(State(rt): State<AppState>) -> Response {
-    let comics = match rt.db.list_comics() {
-        Ok(rows) => rows,
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
+/// Find an existing comic book by `comic_id` or apostrophe-insensitive `slug_match_key`,
+/// or automatically insert a new book into `comics` so every worked comic appears on Rak Komik.
+fn ensure_comic_book_for_job(
+    conn: &rusqlite::Connection,
+    title: &str,
+    title_slug: &str,
+    explicit_comic_id: Option<&str>,
+    activity_ts: f64,
+) -> Option<String> {
+    let ts = if activity_ts > 0.0 { activity_ts } else { now_unix_f64() };
+    if let Some(cid) = explicit_comic_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let exists: Option<String> = conn
+            .query_row("SELECT id FROM comics WHERE id=?", params![cid], |r| r.get(0))
+            .optional()
+            .unwrap_or(None);
+        if let Some(id) = exists {
+            let _ = conn.execute(
+                "UPDATE comics SET updated_at = MAX(updated_at, ?) WHERE id=?",
+                params![ts, id],
+            );
+            return Some(id);
+        }
+    }
 
-    // Enrich each comic with jobs matched by comic_id OR normalized title_slug
+    let clean_title = title.trim();
+    let slug = folder_slug(
+        if title_slug.trim().is_empty() { clean_title } else { title_slug },
+        "komik",
+    );
+    let target_key = slug_match_key(&slug);
+    if clean_title.is_empty()
+        || clean_title.eq_ignore_ascii_case("tanpa judul")
+        || target_key.is_empty()
+        || target_key == "tanpajudul"
+    {
+        return None;
+    }
+
+    if let Ok(mut stmt) = conn.prepare("SELECT id, slug FROM comics") {
+        if let Ok(iter) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            for (cid, cslug) in iter.flatten() {
+                if slug_match_key(&cslug) == target_key {
+                    let _ = conn.execute(
+                        "UPDATE comics SET updated_at = MAX(updated_at, ?) WHERE id=?",
+                        params![ts, cid],
+                    );
+                    return Some(cid);
+                }
+            }
+        }
+    }
+
+    let id = Uuid::new_v4().to_string();
+    let _ = conn.execute(
+        "INSERT OR IGNORE INTO comics(id, title, slug, category, created_at, updated_at) VALUES(?,?,?,?,?,?)",
+        params![id, clean_title, slug, "manhwa", ts, ts],
+    );
+    conn.query_row("SELECT id FROM comics WHERE slug=?", params![slug], |r| r.get(0))
+        .optional()
+        .unwrap_or(Some(id))
+}
+
+async fn get_comics(State(rt): State<AppState>) -> Response {
+    // Enrich each comic with jobs matched by comic_id OR normalized title_slug,
+    // and auto-register any worked comic from `jobs` that doesn't have a book row yet.
     let mut jobs_by_key: HashMap<String, (std::collections::HashSet<String>, usize, bool, f64)> =
         HashMap::new();
     let mut jobs_by_id: HashMap<String, (std::collections::HashSet<String>, usize, bool, f64)> =
         HashMap::new();
+    let mut discovered_titles: HashMap<String, (String, String, f64)> = HashMap::new();
+
     if let Ok(conn) = rt.db.open() {
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT j.id, j.options_json, j.status, j.updated_at,
+            "SELECT j.id, j.options_json, j.status, COALESCE(j.updated_at, j.created_at, 0.0),
                     EXISTS(SELECT 1 FROM images i WHERE i.job_id = j.id AND i.output_path IS NOT NULL)
              FROM jobs j
              WHERE j.status NOT IN ('CANCELLED')",
@@ -449,16 +509,28 @@ async fn get_comics(State(rt): State<AppState>) -> Response {
                 for (_, opts_raw, status, updated_at, has_img) in iter.flatten() {
                     let opts: Value = serde_json::from_str(&opts_raw).unwrap_or_else(|_| json!({}));
                     let ch_slug = folder_slug(&extract_job_chapter(&opts), "1");
-                    let skey = slug_match_key(&extract_job_title_slug(&opts));
+                    let jtitle = extract_job_title(&opts);
+                    let jslug = extract_job_title_slug(&opts);
+                    let skey = slug_match_key(&jslug);
                     let cover_ok = has_img && matches!(status.as_str(), "COMPLETED" | "REVIEW");
                     if !skey.is_empty() {
                         let e = jobs_by_key
-                            .entry(skey)
+                            .entry(skey.clone())
                             .or_insert_with(|| (Default::default(), 0, false, 0.0));
                         e.0.insert(ch_slug.clone());
                         e.1 += 1;
                         e.2 |= cover_ok;
                         e.3 = e.3.max(updated_at);
+                        if !jtitle.eq_ignore_ascii_case("tanpa judul") && skey != "tanpajudul" {
+                            let d = discovered_titles
+                                .entry(skey)
+                                .or_insert_with(|| (jtitle.clone(), jslug.clone(), updated_at));
+                            if updated_at >= d.2 {
+                                d.0 = jtitle;
+                                d.1 = jslug;
+                                d.2 = updated_at;
+                            }
+                        }
                     }
                     if let Some(cid) = opts.get("comic_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                         let e = jobs_by_id
@@ -472,9 +544,30 @@ async fn get_comics(State(rt): State<AppState>) -> Response {
                 }
             }
         }
+
+        // Auto-register any worked comic title missing from `comics` (e.g. submitted via CLI/API)
+        let mut existing_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Ok(mut cstmt) = conn.prepare("SELECT slug FROM comics") {
+            if let Ok(citer) = cstmt.query_map([], |r| r.get::<_, String>(0)) {
+                for s in citer.flatten() {
+                    existing_keys.insert(slug_match_key(&s));
+                }
+            }
+        }
+        for (skey, (title, slug, ts)) in discovered_titles {
+            if !existing_keys.contains(&skey) {
+                let _ = ensure_comic_book_for_job(&conn, &title, &slug, None, ts);
+                existing_keys.insert(skey);
+            }
+        }
     }
 
-    let enriched: Vec<Value> = comics
+    let comics = match rt.db.list_comics() {
+        Ok(rows) => rows,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let mut enriched: Vec<(f64, Value)> = comics
         .into_iter()
         .map(|c| {
             let skey = slug_match_key(&c.slug);
@@ -495,21 +588,27 @@ async fn get_comics(State(rt): State<AppState>) -> Response {
                 latest_at = latest_at.max(*ts);
             }
             let ch_count = (c.chapter_count.max(0) as usize).max(ch_set.len());
-            json!({
-                "id": c.id,
-                "title": c.title,
-                "slug": c.slug,
-                "category": c.category,
-                "created_at": c.created_at,
-                "updated_at": latest_at,
-                "chapter_count": ch_count,
-                "job_count": jcnt,
-                "has_cover": has_cover,
-            })
+            (
+                latest_at,
+                json!({
+                    "id": c.id,
+                    "title": c.title,
+                    "slug": c.slug,
+                    "category": c.category,
+                    "created_at": c.created_at,
+                    "updated_at": latest_at,
+                    "chapter_count": ch_count,
+                    "job_count": jcnt,
+                    "has_cover": has_cover,
+                }),
+            )
         })
         .collect();
 
-    Json(enriched).into_response()
+    enriched.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let out: Vec<Value> = enriched.into_iter().map(|(_, v)| v).collect();
+
+    Json(out).into_response()
 }
 
 /// Serve a cached 3:4 portrait cover thumbnail (`360x480` JPEG) extracted from the first
@@ -1827,7 +1926,18 @@ async fn post_job(State(rt): State<AppState>, mut multipart: Multipart) -> Respo
         "original_names": original_names,
         "input_files": extracted_files.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).collect::<Vec<_>>(),
     });
-    if let Some(cid) = fields.get("comicId").filter(|s| !s.is_empty()) {
+    let explicit_cid = fields
+        .get("comicId")
+        .or_else(|| fields.get("comic_id"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    if let Ok(conn) = rt.db.open() {
+        if let Some(resolved_cid) =
+            ensure_comic_book_for_job(&conn, &title, &title_slug, explicit_cid, now_unix_f64())
+        {
+            options["comic_id"] = json!(resolved_cid);
+        }
+    } else if let Some(cid) = explicit_cid {
         options["comic_id"] = json!(cid);
     }
     if let Some(chid) = fields.get("chapterId").filter(|s| !s.is_empty()) {
