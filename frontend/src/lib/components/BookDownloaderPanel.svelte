@@ -18,6 +18,7 @@
 		BookMarked,
 		ChevronRight
 	} from 'lucide-svelte';
+	import { untrack } from 'svelte';
 	import { apiFetch, formatBytes, type Chapter, type Comic } from '$lib/api';
 
 	interface RawLink {
@@ -500,12 +501,17 @@
 		return 'border-amber-500/30 bg-amber-500/10 text-amber-300';
 	}
 
+	let lastLoadedComicId = '';
 	$effect(() => {
 		const cid = comic.id;
-		loadSources();
-		loadRawLinkAndChapters(cid);
-		loadLocalForBook();
-		loadTasks();
+		if (!cid || cid === lastLoadedComicId) return;
+		lastLoadedComicId = cid;
+		untrack(() => {
+			loadSources();
+			loadRawLinkAndChapters(cid);
+			loadLocalForBook();
+			loadTasks();
+		});
 	});
 
 	$effect(() => {
