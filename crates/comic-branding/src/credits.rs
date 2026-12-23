@@ -15,7 +15,7 @@ pub fn confirmed_credit(text: &str) -> bool {
     static STRONG_RE: OnceLock<Regex> = OnceLock::new();
     let strong = STRONG_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:luacomic\.(?:org|net|com)|rinkocomics|rinko\s*comics?|mist\s*scans?|thunderscans|en-thunderscans|ecomix\.com|discor[do]\.gg/|patreon\.com|read\s+(?:only\s+)?at|read\s+this\s+ser[il]es|read\s+the\s+chapter\s+on|reader\s+that\s+does\s+not\s+support|website\s*has\s*been\s*detected|support\s+us|your\s+support\s+means|continuing\s+to\s+publish|quality\s+and\s+translation|translated\s+by|scanlat(?:ed|ion)\s+by|join\s+our\s+discord|www\.[a-z0-9-]+\.[a-z]{2,}|\b[a-z0-9-]*(?:scans?|comics?|omics?|m[il1e]es?|toon|manga|manhwa)\.(?:org|com|net|gg|io|to|me|tv|co|cc|xyz|site|live|club)\b)",
+            r"(?i)(?:luacomic\.(?:org|net|com)|rinkocomics|rinko\s*comics?|mist\s*scans?|thunder\s*scans?|en-thunderscans|ecomix\.com|discor[do]\.gg/|patreon\.com|read\s+(?:only\s+)?at|read\s+this\s+ser[il]es|read\s+the\s+chapter\s+on|reader\s+that\s+does\s+not\s+support|website\s*has\s*been\s*detected|support\s+us|your\s+support\s+means|continuing\s+to\s+publish|more\s+amazing\s+ser[il]es|quality\s+and\s+translation|translated\s+by|scanlat(?:ed|ion)\s+by|join\s+our\s+discord|www\.[a-z0-9-]+\.[a-z]{2,}|\b[a-z0-9-]*(?:scans?|comics?|omics?|m[il1e]es?|toon|manga|manhwa)\.(?:org|com|net|gg|io|to|me|tv|co|cc|xyz|site|live|club)\b)",
         )
         .unwrap()
     });
@@ -26,7 +26,7 @@ pub fn confirmed_credit(text: &str) -> bool {
     static BRAND_RE: OnceLock<Regex> = OnceLock::new();
     let brand = BRAND_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^\s*(?:a?\s*warning!?|eva\s*scans|mist\s*scans?|ken\s*(?:comics?|scans?)|luster\s*scans?|asura\s*scans?|vortex\s*scans?|thunder\s*scans?|luacomic|flame\s*comics?|reaper\s*scans?|rinko|rinkc|inko|rink|reach\s+out!?)\s*[!|•·\-]*\s*$",
+            r"(?i)^\s*(?:a?\s*warning!?|eva\s*scans|mist\s*scans?|ken\s*(?:comics?|scans?)|luster\s*scans?|asura\s*scans?|vortex\s*scans?|thunder\s*scans?|thunder|scans|luacomic|flame\s*comics?|reaper\s*scans?|rinko|rinkc|inko|rink|reach\s+out!?)\s*[!|•·\-]*\s*$",
         )
         .unwrap()
     });
@@ -94,11 +94,57 @@ fn is_floating_watermark_token(text: &str) -> bool {
     )
 }
 
+/// Returns `true` if there is genuine comic dialogue or a drawn panel band (`>= 140` non-uniform
+/// non-credit rows) between `y1` and `y2`, meaning two credit anchors belong to different sections
+/// rather than paragraphs inside the same intro/outro credit card.
+fn has_intervening_comic_content(img: &RgbImage, ocr: &OcrResult, y1: u32, y2: u32) -> bool {
+    if y2 <= y1 + 12 {
+        return false;
+    }
+    // 1. Real non-credit dialogue sitting strictly between `y1` and `y2`?
+    for r in &ocr.regions {
+        let ry = r.bbox.y.max(0) as u32;
+        let rb = r.bbox.bottom().max(0) as u32;
+        if ry >= y1 && rb <= y2 && r.confidence >= 0.72 && !confirmed_credit(&r.text) {
+            let alnum = r.text.chars().filter(|c| c.is_alphanumeric()).count();
+            if alnum >= 4 {
+                return true;
+            }
+        }
+    }
+    // 2. Substantial drawn artwork panel (`>= 140` non-uniform rows outside any credit box)?
+    let mut non_uniform_art_rows = 0u32;
+    for y in y1..y2.min(img.height()) {
+        if is_full_row_uniform(img, y) {
+            continue;
+        }
+        let covered_by_ocr = ocr.regions.iter().any(|r| {
+            let ry = (r.bbox.y - 6).max(0) as u32;
+            let rb = (r.bbox.bottom() + 6).max(0) as u32;
+            y >= ry && y <= rb
+        });
+        if !covered_by_ocr {
+            non_uniform_art_rows += 1;
+            if non_uniform_art_rows >= 140 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_dark_uniform_row(img: &RgbImage, y: u32) -> bool {
+    if !is_full_row_uniform(img, y) {
+        return false;
+    }
+    let p = img.get_pixel(img.width() / 2, y);
+    (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) < 95.0
+}
+
 /// Detect top intro and bottom outro full-width scanlator credit card bands.
-/// Uses cluster-based credit anchor grouping so generic lines inside a credit card
-/// (e.g. `"THUNDER"`, `"SCANS"`, `"MORE AMAZING SERIES..."`) never abort card detection,
-/// while excluding floating mid-page watermarks (`RINKO` / `COMICS.COM`) and never chaining
-/// across a wide uniform webtoon gutter.
+/// Chains credit anchors across uniform solid black/white card spacing (never breaking
+/// inside a multi-paragraph dark warning card like ThunderScans' `WARNING!` + `READ AT ...`),
+/// while stopping immediately if real comic dialogue or drawn panel artwork intervenes.
 pub fn detect_credit_card_bands(img: &RgbImage, ocr: &OcrResult) -> CreditCardBands {
     let mut bands = CreditCardBands::default();
     let (w, h) = img.dimensions();
@@ -122,7 +168,8 @@ pub fn detect_credit_card_bands(img: &RgbImage, ocr: &OcrResult) -> CreditCardBa
 
     // 1. TOP INTRO CREDIT CARD:
     // Collect credit anchors starting near the top of the page (first anchor y < 900)
-    // and chain any additional credit anchors within 650px vertically (max bottom <= 2400).
+    // and chain any additional credit anchors within 650px vertically (max bottom <= 2400),
+    // bridging uniform dark/white card padding as long as no comic dialogue/panel intervenes.
     let mut top_candidates: Vec<&OcrRegion> = card_regions
         .iter()
         .copied()
@@ -136,9 +183,9 @@ pub fn detect_credit_card_bands(img: &RgbImage, ocr: &OcrResult) -> CreditCardBa
             let mut chain_count = 1usize;
             for r in top_candidates.iter().skip(1) {
                 let ry = r.bbox.y as u32;
-                let separated_by_gutter = ry > chain_bottom + 24
-                    && find_uniform_gutter_down(img, chain_bottom, ry, 20).is_some();
-                if !separated_by_gutter
+                let blocked = ry > chain_bottom + 12
+                    && has_intervening_comic_content(img, ocr, chain_bottom + 4, ry);
+                if !blocked
                     && ry <= chain_bottom.saturating_add(650)
                     && (r.bbox.bottom() as u32) <= 2400
                 {
@@ -148,12 +195,18 @@ pub fn detect_credit_card_bands(img: &RgbImage, ocr: &OcrResult) -> CreditCardBa
                     break;
                 }
             }
-            if chain_count >= 3 && chain_bottom.saturating_sub(chain_top) >= 160 {
-                let search_end = (chain_bottom + 320).min(h);
-                if let Some(gutter_y) =
+            if chain_count >= 2 && chain_bottom.saturating_sub(chain_top) >= 90 {
+                let search_end = (chain_bottom + 360).min(h);
+                if let Some(mut gutter_y) =
                     find_uniform_gutter_down(img, chain_bottom.saturating_add(4), search_end, 10)
                 {
-                    bands.intro_bottom_y = Some(gutter_y);
+                    // If the intro card itself ends with solid black padding, advance past the
+                    // dark card bottom into the white webtoon gutter so zero dark stub remains.
+                    let dark_limit = (gutter_y + 260).min(h);
+                    while gutter_y < dark_limit && is_dark_uniform_row(img, gutter_y) {
+                        gutter_y += 1;
+                    }
+                    bands.intro_bottom_y = Some(gutter_y.min(h));
                 }
             }
         }
@@ -164,7 +217,7 @@ pub fn detect_credit_card_bands(img: &RgbImage, ocr: &OcrResult) -> CreditCardBa
     // 2. BOTTOM OUTRO CREDIT CARD:
     // Collect credit anchors near the bottom of the page (within last 2400px), excluding
     // standalone `ecomix.com` publisher lines from the card anchor chain so we cleanly find
-    // the gutter right above the dark outro card, then optionally wipe `ecomix.com` above it.
+    // the gutter right above the dark outro card, then also trim `ecomix.com` above it.
     let min_outro_y = h.saturating_sub(2400).max(intro_floor);
     let mut bot_candidates: Vec<&OcrRegion> = card_regions
         .iter()
@@ -182,9 +235,9 @@ pub fn detect_credit_card_bands(img: &RgbImage, ocr: &OcrResult) -> CreditCardBa
             let mut chain_count = 1usize;
             for r in bot_candidates.iter().skip(1) {
                 let rb = r.bbox.bottom() as u32;
-                let separated_by_gutter = chain_top > rb + 24
-                    && find_uniform_gutter_down(img, rb, chain_top, 20).is_some();
-                if !separated_by_gutter
+                let blocked = chain_top > rb + 12
+                    && has_intervening_comic_content(img, ocr, rb + 4, chain_top);
+                if !blocked
                     && rb.saturating_add(750) >= chain_top
                     && (r.bbox.y as u32) >= min_outro_y
                 {
@@ -194,12 +247,18 @@ pub fn detect_credit_card_bands(img: &RgbImage, ocr: &OcrResult) -> CreditCardBa
                     break;
                 }
             }
-            if chain_count >= 3 && chain_bottom.saturating_sub(chain_top) >= 160 {
+            if chain_count >= 2 && chain_bottom.saturating_sub(chain_top) >= 90 {
                 let search_start = chain_top.saturating_sub(420).max(intro_floor);
-                if let Some(gutter_y) = find_uniform_gutter_up(img, search_start, chain_top, 10) {
+                if let Some(mut gutter_y) = find_uniform_gutter_up(img, search_start, chain_top, 10)
+                {
+                    // Trim back past any leading dark top padding of the outro card into clean gutter
+                    let dark_floor = gutter_y.saturating_sub(260).max(intro_floor);
+                    while gutter_y > dark_floor && is_dark_uniform_row(img, gutter_y) {
+                        gutter_y = gutter_y.saturating_sub(1);
+                    }
                     bands.outro_top_y = Some(gutter_y);
                     // Also check for raw publisher watermark (`ecomix.com` + Hangul logo) sitting
-                    // in the white gutter within 400px above `gutter_y`.
+                    // in the white gutter within 420px above `gutter_y`.
                     for r in &credit_regions {
                         if r.text.to_ascii_lowercase().contains("ecomix") {
                             let ry = r.bbox.y as u32;
@@ -227,6 +286,10 @@ pub fn detect_credit_card_bands(img: &RgbImage, ocr: &OcrResult) -> CreditCardBa
 pub struct BrandingReplaceReport {
     pub intro_replaced: bool,
     pub outro_replaced: bool,
+    /// Pixels cleanly cropped from the top of the image to remove a raw intro credit card.
+    pub crop_top: u32,
+    /// Pixels cleanly cropped from the bottom of the image to remove a raw outro credit card.
+    pub crop_bottom: u32,
     pub pills_replaced: usize,
     pub visual_logos_replaced: usize,
 }
@@ -255,13 +318,14 @@ fn cached_templates_for_dir(branding_dir: &Path) -> Vec<crate::template::VisualL
     loaded
 }
 
-/// Detect and replace ALL raw scanlator credits/logos on `img`:
-/// 1. Full-width top intro warning/promo card -> replaced with Ryukomik `banner.png`.
-/// 2. Full-width bottom outro credit card -> replaced with Ryukomik `banner.png`.
+/// Detect and remove/replace ALL raw scanlator credits/logos on `img`:
+/// 1. Full-width top intro warning/promo card -> cleanly CROPPED OFF (never patched line-by-line).
+/// 2. Full-width bottom outro credit card (+ publisher credit above it) -> cleanly CROPPED OFF.
 /// 3. Mid-page scanlator badge/ribbon pills (e.g. ThunderScans purple hexagon + ribbon,
-///    MistScans/LuaComic/Luster/KenComics pills) -> erased cleanly via LaMa and replaced with Ryukomik `watermark.png`.
+///    MistScans/LuaComic/Luster/KenComics pills) -> erased cleanly via MI-GAN/LaMa and optionally
+///    stamped with a single sparse Ryukomik `watermark.png` (never stacked vertically).
 /// 4. Textless visual logo emblems (`vortex-red-template.png` & `templates/*.png`) -> detected via
-///    multi-scale ZNCC visual template matching and seamlessly reconstructed via LaMa ONNX.
+///    multi-scale ZNCC visual template matching and seamlessly reconstructed via MI-GAN/LaMa ONNX.
 pub fn replace_scanlator_branding(
     img: &mut RgbImage,
     ocr: &OcrResult,
@@ -271,7 +335,7 @@ pub fn replace_scanlator_branding(
     replace_scanlator_branding_with_inpaint(img, ocr, logo_path, banner_path, None)
 }
 
-/// Same as `replace_scanlator_branding`, optionally using an external inpaint callback (e.g. LaMa ONNX)
+/// Same as `replace_scanlator_branding`, optionally using an external inpaint callback (MI-GAN/LaMa ONNX)
 /// to seamlessly reconstruct panel artwork underneath mid-page scanlator pills and textless visual logos.
 pub fn replace_scanlator_branding_with_inpaint(
     img: &mut RgbImage,
@@ -294,6 +358,8 @@ pub fn replace_scanlator_branding_with_inpaint(
 
     let mut intro_bottom_y = 0u32;
     let mut outro_top_y = h;
+    let mut crop_start = 0u32;
+    let mut crop_end = h;
     let mut replaced_boxes: Vec<BBox> = Vec::new();
     let prepared_logo = load_trimmed_outlined_logo(logo_path);
 
@@ -302,26 +368,35 @@ pub fn replace_scanlator_branding_with_inpaint(
         intro_bottom_y = bands.intro_bottom_y.unwrap_or(0);
         outro_top_y = bands.outro_top_y.unwrap_or(h);
 
-        // 1. TOP INTRO CREDIT CARD
-        if let Some(y_end) = bands.intro_bottom_y {
-            paint_ryukomik_banner_region(img, 0, y_end, banner_path);
-            report.intro_replaced = true;
+        // Compute clean top/bottom crop bounds to cut raw intro & outro credit cards completely.
+        // Include `pre_outro_wipe` (e.g. `ecomix.com`) inside the bottom crop when present.
+        let desired_start = bands.intro_bottom_y.unwrap_or(0).min(h);
+        let desired_end = match (bands.outro_top_y, bands.pre_outro_wipe) {
+            (Some(oy), Some((w1, _))) => w1.min(oy),
+            (Some(oy), None) => oy,
+            _ => h,
         }
+        .min(h);
 
-        // 2. BOTTOM OUTRO CREDIT CARD (+ optional raw publisher wipe in white gutter above it)
-        if let Some((w1, w2)) = bands.pre_outro_wipe {
-            if w2 > w1 && w2 <= h {
-                let gutter_px = *img.get_pixel(0, w1.min(h - 1));
-                for y in w1..w2 {
-                    for x in 0..w {
-                        img.put_pixel(x, y, gutter_px);
-                    }
-                }
+        if desired_end.saturating_sub(desired_start) >= 240 {
+            crop_start = desired_start;
+            crop_end = desired_end;
+            if crop_start > 0 {
+                report.intro_replaced = true;
             }
-        }
-        if let Some(y_start) = bands.outro_top_y {
-            paint_ryukomik_banner_region(img, y_start, h, banner_path);
-            report.outro_replaced = true;
+            if crop_end < h {
+                report.outro_replaced = true;
+            }
+        } else {
+            // Standalone full-page credit card: paint single clean Ryukomik banner instead of 0px crop.
+            if let Some(y_end) = bands.intro_bottom_y {
+                paint_ryukomik_banner_region(img, 0, y_end, banner_path);
+                report.intro_replaced = true;
+            }
+            if let Some(y_start) = bands.outro_top_y {
+                paint_ryukomik_banner_region(img, y_start, h, banner_path);
+                report.outro_replaced = true;
+            }
         }
 
         // 3. MID-PAGE SCANLATOR BADGES / RIBBON PILLS / FLOATING WATERMARKS
@@ -356,18 +431,31 @@ pub fn replace_scanlator_branding_with_inpaint(
             merged_pills.push((b, txt));
         }
 
+        // Anti-stacking guard: always erase raw pills, but never stamp a Ryukomik logo within
+        // 600px vertically of another already-stamped logo.
+        let mut last_stamped_y: Option<i32> = None;
         for (pill_text_box, cluster_text) in merged_pills {
             if pill_text_box.width < 20 || pill_text_box.height < 8 {
                 continue;
             }
+            let allow_stamp = last_stamped_y
+                .is_none_or(|prev_y| (pill_text_box.y - prev_y).abs() >= 600);
+            let logo_for_pill = if allow_stamp {
+                prepared_logo.as_ref()
+            } else {
+                None
+            };
             if replace_midpage_credit_item(
                 img,
                 pill_text_box,
                 &cluster_text,
-                prepared_logo.as_ref(),
+                logo_for_pill,
                 &mut inpaint_fn,
             ) {
                 report.pills_replaced += 1;
+                if logo_for_pill.is_some() {
+                    last_stamped_y = Some(pill_text_box.y);
+                }
                 replaced_boxes.push(pill_text_box.expand(96, 48, w, h));
             }
         }
@@ -381,8 +469,8 @@ pub fn replace_scanlator_branding_with_inpaint(
                 let visual_hits = crate::template::detect_visual_logos(
                     img,
                     &templates,
-                    intro_bottom_y,
-                    outro_top_y,
+                    intro_bottom_y.max(crop_start),
+                    outro_top_y.min(crop_end),
                 );
                 for hit in visual_hits {
                     let already_handled = replaced_boxes.iter().any(|rb| {
@@ -410,6 +498,14 @@ pub fn replace_scanlator_branding_with_inpaint(
                 }
             }
         }
+    }
+
+    // 5. Physically crop raw intro/outro credit bands off the top/bottom of the strip
+    if (crop_start > 0 || crop_end < h) && crop_end > crop_start + 16 {
+        let new_h = crop_end - crop_start;
+        *img = imageops::crop_imm(img, 0, crop_start, w, new_h).to_image();
+        report.crop_top = crop_start;
+        report.crop_bottom = h - crop_end;
     }
 
     report
@@ -1542,4 +1638,159 @@ mod tests {
             MidpageCreditKind::WidePill
         );
     }
+
+    #[test]
+    fn devil27_dark_warning_intro_and_white_support_card_are_cropped_cleanly() {
+        // Reproduces Devil Ch. 27 page-001 (800x2600):
+        // y=0..1120 solid dark #101010 ThunderScans WARNING! card with uniform black gaps between lines,
+        // y=1120..1500 white section with "READ AT EN-THUNDERSCANS.COM / TO SUPPORT US!",
+        // y=1700..2600 actual comic artwork (colored panel).
+        let mut img = RgbImage::from_pixel(800, 2600, Rgb([255, 255, 255]));
+        for y in 0..1120 {
+            for x in 0..800 {
+                img.put_pixel(x, y, Rgb([16, 16, 16]));
+            }
+        }
+        // Paint fake white text rows inside warning card & white support card
+        for &(y1, y2, c) in &[
+            (158u32, 244u32, Rgb([245, 245, 245])),
+            (398, 475, Rgb([245, 245, 245])),
+            (580, 657, Rgb([245, 245, 245])),
+            (731, 858, Rgb([245, 245, 245])),
+            (941, 964, Rgb([245, 245, 245])),
+            (1225, 1274, Rgb([20, 20, 20])),
+            (1311, 1374, Rgb([20, 20, 20])),
+        ] {
+            for y in y1..y2 {
+                for x in 80..720 {
+                    img.put_pixel(x, y, c);
+                }
+            }
+        }
+        // Drawn comic artwork starting at y=1750
+        for y in 1750..2600 {
+            for x in 0..800 {
+                img.put_pixel(x, y, Rgb([(x % 200) as u8, 120, 190]));
+            }
+        }
+
+        let mk = |id: &str, text: &str, x: i32, y: i32, w: i32, h: i32| OcrRegion {
+            id: id.into(),
+            text: text.into(),
+            confidence: 0.98,
+            bbox: BBox::new(x, y, w, h),
+            polygon: vec![],
+            angle_deg: 0.0,
+            block_id: None,
+        };
+        let ocr = OcrResult {
+            width: 800,
+            height: 2600,
+            region_count: 11,
+            regions: vec![
+                mk("r1", "WARNING!", 86, 158, 661, 86),
+                mk("r2", "READER THAT DOES NOT SUPPORT", 36, 398, 720, 29),
+                mk("r3", "OUR WEBSITEHAS BEENDETECTED!", 34, 445, 735, 30),
+                mk("r4", "PLEASE READ THIS SERiES ON OUR WEBSITE", 76, 580, 631, 28),
+                mk("r5", "EN-THUNDERSCANS.COM", 222, 631, 348, 26),
+                mk("r6", "to SUPPORt US iN CONTiNUiNG to PUBLiSH", 71, 731, 633, 25),
+                mk("r7", "MORE AMAZING SERiES WiTH THE BEST POSSiBLE", 31, 781, 711, 25),
+                mk("r8", "QUALITY AND TRANSLATION", 191, 832, 401, 26),
+                mk("r9", "- THUNDERSCANS TEAM", 483, 941, 288, 23),
+                mk("r10", "READ AT EN-THUNDERSCANS.COM", 72, 1225, 659, 49),
+                mk("r11", "TO SUPPORT US!", 186, 1311, 397, 63),
+            ],
+            seconds: 0.0,
+            peak_rss_mb: 0.0,
+            backend: "test".into(),
+            text_blocks: vec![],
+        };
+
+        let rep = replace_scanlator_branding(
+            &mut img,
+            &ocr,
+            Path::new("nonexistent-logo.png"),
+            Path::new("nonexistent-banner.png"),
+        );
+        assert!(rep.intro_replaced, "intro card must be detected");
+        assert_eq!(rep.pills_replaced, 0, "intro lines must NOT be stamped as mid-page pills");
+        assert!(
+            rep.crop_top >= 1375 && rep.crop_top <= 1650,
+            "expected clean crop right below support text, got crop_top={}",
+            rep.crop_top
+        );
+        assert_eq!(img.height(), 2600 - rep.crop_top);
+        // Top of cropped image should be clean white gutter, NOT black warning card
+        assert_eq!(*img.get_pixel(400, 0), Rgb([255, 255, 255]));
+    }
+
+    #[test]
+    fn outro_credit_card_and_ecomix_are_cropped_cleanly() {
+        let mut img = RgbImage::from_pixel(800, 2600, Rgb([255, 255, 255]));
+        // Drawn comic artwork in top 1500px
+        for y in 0..1500 {
+            for x in 0..800 {
+                img.put_pixel(x, y, Rgb([60, (x % 180) as u8, 140]));
+            }
+        }
+        // Publisher line in white gutter at y=1680..1760
+        for y in 1680..1760 {
+            for x in 320..480 {
+                img.put_pixel(x, y, Rgb([30, 30, 30]));
+            }
+        }
+        // Dark ThunderScans outro card at y=1900..2600
+        for y in 1900..2600 {
+            for x in 0..800 {
+                img.put_pixel(x, y, Rgb([18, 18, 22]));
+            }
+        }
+        for &(y1, y2) in &[(1980u32, 2020u32), (2060, 2200), (2260, 2400), (2480, 2540)] {
+            for y in y1..y2 {
+                for x in 140..690 {
+                    img.put_pixel(x, y, Rgb([240, 240, 240]));
+                }
+            }
+        }
+        let mk = |id: &str, text: &str, x: i32, y: i32, w: i32, h: i32| OcrRegion {
+            id: id.into(),
+            text: text.into(),
+            confidence: 0.99,
+            bbox: BBox::new(x, y, w, h),
+            polygon: vec![],
+            angle_deg: 0.0,
+            block_id: None,
+        };
+        let ocr = OcrResult {
+            width: 800,
+            height: 2600,
+            region_count: 5,
+            regions: vec![
+                mk("e1", "ecomix.com", 329, 1740, 142, 20),
+                mk("o1", "READ ONLY AT", 117, 1980, 152, 29),
+                mk("o2", "THUNDER", 141, 2060, 545, 140),
+                mk("o3", "SCANS", 352, 2260, 336, 130),
+                mk("o4", "EN-THUNDERSCANS.COM", 435, 2500, 286, 25),
+            ],
+            seconds: 0.0,
+            peak_rss_mb: 0.0,
+            backend: "test".into(),
+            text_blocks: vec![],
+        };
+        let rep = replace_scanlator_branding(
+            &mut img,
+            &ocr,
+            Path::new("nonexistent-logo.png"),
+            Path::new("nonexistent-banner.png"),
+        );
+        assert!(rep.outro_replaced, "outro card must be detected");
+        assert_eq!(rep.pills_replaced, 0);
+        assert!(
+            rep.crop_bottom >= 850 && rep.crop_bottom <= 1100,
+            "expected both ecomix and outro cropped cleanly, got crop_bottom={}",
+            rep.crop_bottom
+        );
+        assert_eq!(img.height(), 2600 - rep.crop_bottom);
+    }
 }
+

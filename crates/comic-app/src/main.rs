@@ -319,6 +319,7 @@ fn run_benchmark(
     let d_typeset = t0.elapsed().as_secs_f64() * 1000.0;
 
     let t0 = Instant::now();
+    let mut brand_report = comic_branding::BrandingReplaceReport::default();
     if let Some(ref ocr_res) = ocr_opt {
         let banner_path = runtime.cfg.root_dir.join("assets/branding/banner.png");
         let logo_cfg = LogoStampConfig::from(&runtime.cfg);
@@ -328,7 +329,7 @@ fn run_benchmark(
                 .inpaint_rect_within_bounds(im, rect, bounds)
                 .unwrap_or(false)
         };
-        let _ = comic_branding::apply_full_page_branding_with_inpaint(
+        brand_report = comic_branding::apply_full_page_branding_with_inpaint(
             &mut ts_img,
             ocr_res,
             &logo_cfg,
@@ -356,6 +357,15 @@ fn run_benchmark(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
             "dimensions": [img.width(), img.height()],
+            "output_dimensions": [ts_img.width(), ts_img.height()],
+            "branding": {
+                "intro_replaced": brand_report.intro_replaced,
+                "outro_replaced": brand_report.outro_replaced,
+                "crop_top": brand_report.crop_top,
+                "crop_bottom": brand_report.crop_bottom,
+                "pills_replaced": brand_report.pills_replaced,
+                "visual_logos_replaced": brand_report.visual_logos_replaced,
+            },
             "groups": groups.len(),
             "translated_groups": groups.iter().filter(|g| !g.translation.is_empty()).count(),
             "typeset_ok": ts_rep.results.iter().filter(|r| r.status == "TYPESET").count(),

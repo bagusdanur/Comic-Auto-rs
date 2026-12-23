@@ -254,7 +254,7 @@ impl PipelineRuntime {
                     .inpaint_rect_within_bounds(im, rect, bounds)
                     .unwrap_or(false)
             };
-            let _ = apply_full_page_branding_with_inpaint(
+            let _brand_report = apply_full_page_branding_with_inpaint(
                 &mut out_img,
                 &ocr_result,
                 &logo_cfg,
@@ -273,7 +273,7 @@ impl PipelineRuntime {
                 job_dir: page_meta_dir.to_string_lossy().to_string(),
                 durations,
                 seconds: round2(total_started.elapsed().as_secs_f64() + ocr_seconds),
-                dimensions: [w, h],
+                dimensions: [out_img.width(), out_img.height()],
                 ocr_regions: ocr_result.region_count,
                 translated_groups: 0,
                 review_ids: vec![],
@@ -372,7 +372,7 @@ impl PipelineRuntime {
 
         // Stage 6: Typesetting v5 (in-memory)
         let t0 = Instant::now();
-        let (mut typeset_img, typeset_report) = self.typeset.typeset_page(
+        let (mut typeset_img, mut typeset_report) = self.typeset.typeset_page(
             &cleaned_img,
             &source_img,
             &groups,
@@ -380,12 +380,8 @@ impl PipelineRuntime {
             &removal_report,
         )?;
         durations.insert("TYPESETTING".into(), round2(t0.elapsed().as_secs_f64()));
-        std::fs::write(
-            page_meta_dir.join("typeset-report.json"),
-            serde_json::to_string_pretty(&typeset_report)?,
-        )?;
 
-        // Stage 7: Branding (intro/outro credit replacement + LaMa mid-page pill replacement + corner logo stamp)
+        // Stage 7: Branding (crop raw intro/outro credit cards + MI-GAN/LaMa mid-page pill replacement + corner logo stamp)
         let t0 = Instant::now();
         let banner_path = self.cfg.root_dir.join("assets/branding/banner.png");
         let mut logo_cfg = LogoStampConfig::from(&self.cfg);
@@ -397,7 +393,7 @@ impl PipelineRuntime {
                 .inpaint_rect_within_bounds(im, rect, bounds)
                 .unwrap_or(false)
         };
-        let _ = apply_full_page_branding_with_inpaint(
+        let brand_report = apply_full_page_branding_with_inpaint(
             &mut typeset_img,
             &ocr_result,
             &logo_cfg,
@@ -406,11 +402,50 @@ impl PipelineRuntime {
         );
         durations.insert("BRANDING".into(), round2(t0.elapsed().as_secs_f64()));
 
+        // Keep cleaned.png and Bubble Editor coordinates aligned when top/bottom raw credit cards were cropped off.
+        let out_w = typeset_img.width();
+        let out_h = typeset_img.height();
+        if brand_report.crop_top > 0 || brand_report.crop_bottom > 0 {
+            let crop_top = brand_report.crop_top;
+            let cropped_clean =
+                image::imageops::crop_imm(&cleaned_img, 0, crop_top, out_w, out_h).to_image();
+            cropped_clean.save(page_meta_dir.join("cleaned.png"))?;
+
+            let top_i = crop_top as i32;
+            let end_i = (crop_top + out_h) as i32;
+            groups.retain_mut(|g| {
+                if g.bbox.bottom() <= top_i || g.bbox.y >= end_i {
+                    return false;
+                }
+                g.bbox.y -= top_i;
+                for rb in &mut g.region_bboxes {
+                    rb.y -= top_i;
+                }
+                true
+            });
+            typeset_report.results.retain_mut(|r| {
+                if r.bbox.bottom() <= top_i || r.bbox.y >= end_i {
+                    return false;
+                }
+                r.bbox.y -= top_i;
+                true
+            });
+            typeset_report.output_dimensions = [out_w, out_h];
+        }
+        std::fs::write(
+            page_meta_dir.join("typeset-report.json"),
+            serde_json::to_string_pretty(&typeset_report)?,
+        )?;
+
         // Stage 8: Quality V2 Validation + Export
         let t0 = Instant::now();
+        let expected_dims = [
+            w,
+            h.saturating_sub(brand_report.crop_top.saturating_add(brand_report.crop_bottom)),
+        ];
         let qc = validate_quality_v2(
-            [w, h],
-            [typeset_img.width(), typeset_img.height()],
+            expected_dims,
+            [out_w, out_h],
             &removal_report,
             &typeset_report,
         );
@@ -423,8 +458,8 @@ impl PipelineRuntime {
         if !qc.dimensions_match {
             return Err(anyhow!(
                 "Dimension safety failed: {:?} != {:?}",
-                [w, h],
-                [typeset_img.width(), typeset_img.height()]
+                expected_dims,
+                [out_w, out_h]
             ));
         }
         typeset_img.save(output_path)?;
@@ -456,7 +491,7 @@ impl PipelineRuntime {
             job_dir: page_meta_dir.to_string_lossy().to_string(),
             durations,
             seconds: round2(total_started.elapsed().as_secs_f64()),
-            dimensions: [w, h],
+            dimensions: [out_w, out_h],
             ocr_regions: ocr_result.region_count,
             translated_groups: groups.len(),
             review_ids,
