@@ -1,0 +1,20 @@
+[package]
+name = "comic-ocr"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+comic-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true
+imageproc.workspace = true
+ort.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

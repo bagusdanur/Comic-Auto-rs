@@ -1,0 +1,1486 @@
+use crate::logo_stamp::{LogoStampConfig, stamp_logo_in_memory};
+use comic_core::{BBox, OcrRegion, OcrResult};
+use image::{Rgb, RgbImage, Rgba, RgbaImage, imageops::{self, FilterType}};
+use regex::Regex;
+use std::path::Path;
+use std::sync::OnceLock;
+
+/// Strict credit anchor detection — fixes the production bug in `branding_v51.py` (§5.7)
+/// where `"Eva scans the room carefully"` matched `eva\s*scans?` as a scanlator credit!
+pub fn confirmed_credit(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    static STRONG_RE: OnceLock<Regex> = OnceLock::new();
+    let strong = STRONG_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:luacomic\.(?:org|net|com)|rinkocomics|rinko\s*comics?|mist\s*scans?|thunderscans|en-thunderscans|ecomix\.com|discor[do]\.gg/|patreon\.com|read\s+(?:only\s+)?at|read\s+this\s+ser[il]es|read\s+the\s+chapter\s+on|reader\s+that\s+does\s+not\s+support|website\s*has\s*been\s*detected|support\s+us|your\s+support\s+means|continuing\s+to\s+publish|quality\s+and\s+translation|translated\s+by|scanlat(?:ed|ion)\s+by|join\s+our\s+discord|www\.[a-z0-9-]+\.[a-z]{2,}|\b[a-z0-9-]*(?:scans?|comics?|omics?|m[il1e]es?|toon|manga|manhwa)\.(?:org|com|net|gg|io|to|me|tv|co|cc|xyz|site|live|club)\b)",
+        )
+        .unwrap()
+    });
+    if strong.is_match(trimmed) {
+        return true;
+    }
+
+    static BRAND_RE: OnceLock<Regex> = OnceLock::new();
+    let brand = BRAND_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^\s*(?:a?\s*warning!?|eva\s*scans|mist\s*scans?|ken\s*(?:comics?|scans?)|luster\s*scans?|asura\s*scans?|vortex\s*scans?|thunder\s*scans?|luacomic|flame\s*comics?|reaper\s*scans?|rinko|rinkc|inko|rink|reach\s+out!?)\s*[!|•·\-]*\s*$",
+        )
+        .unwrap()
+    });
+    if brand.is_match(trimmed) {
+        let lc = trimmed.to_ascii_lowercase();
+        if lc == "eva scans" && trimmed.starts_with("Eva s") {
+            return false;
+        }
+        return true;
+    }
+
+    false
+}
+
+/// Recognize a source-credit-only intro page (credit banner in top 25% + no dialogue below).
+pub fn is_promo_only_page(ocr: &OcrResult) -> bool {
+    if ocr.regions.is_empty() {
+        return false;
+    }
+    let height = ocr.height.max(1) as f64;
+    let substantive: Vec<_> = ocr
+        .regions
+        .iter()
+        .filter(|r| {
+            r.text.chars().filter(|c| c.is_alphanumeric()).count() >= 4 && r.confidence >= 0.70
+        })
+        .collect();
+    if substantive.is_empty() {
+        return false;
+    }
+    let lowest = substantive
+        .iter()
+        .map(|r| r.bbox.bottom())
+        .max()
+        .unwrap_or(0) as f64;
+    let has_credit = ocr.regions.iter().any(|r| confirmed_credit(&r.text));
+    has_credit && lowest <= height * 0.25
+}
+
+/// Vertical bands of full-width top intro / bottom outro raw scanlator credit cards.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CreditCardBands {
+    /// If `Some(y)`, pixels `[0, y)` are a full-width raw intro credit card.
+    pub intro_bottom_y: Option<u32>,
+    /// If `Some(y)`, pixels `[y, height)` are a full-width raw outro credit card.
+    pub outro_top_y: Option<u32>,
+    /// Optional white-gutter publisher credit wipe range `[y1, y2)` right above `outro_top_y`
+    /// (e.g., `이코믹스` + `ecomix.com`).
+    pub pre_outro_wipe: Option<(u32, u32)>,
+}
+
+fn is_floating_watermark_token(text: &str) -> bool {
+    let lc = text.trim().to_ascii_lowercase();
+    let compact: String = lc.chars().filter(|c| !c.is_whitespace()).collect();
+    matches!(
+        compact.as_str(),
+        "rinko"
+            | "rinkc"
+            | "inko"
+            | "rink"
+            | "comics.com"
+            | "omics.com"
+            | "mies.com"
+            | "rinkocomics.com"
+    )
+}
+
+/// Detect top intro and bottom outro full-width scanlator credit card bands.
+/// Uses cluster-based credit anchor grouping so generic lines inside a credit card
+/// (e.g. `"THUNDER"`, `"SCANS"`, `"MORE AMAZING SERIES..."`) never abort card detection,
+/// while excluding floating mid-page watermarks (`RINKO` / `COMICS.COM`) and never chaining
+/// across a wide uniform webtoon gutter.
+pub fn detect_credit_card_bands(img: &RgbImage, ocr: &OcrResult) -> CreditCardBands {
+    let mut bands = CreditCardBands::default();
+    let (w, h) = img.dimensions();
+    if w < 100 || h < 100 || ocr.regions.is_empty() {
+        return bands;
+    }
+
+    let credit_regions: Vec<&OcrRegion> = ocr
+        .regions
+        .iter()
+        .filter(|r| confirmed_credit(&r.text))
+        .collect();
+    let card_regions: Vec<&OcrRegion> = credit_regions
+        .iter()
+        .copied()
+        .filter(|r| !is_floating_watermark_token(&r.text))
+        .collect();
+    if card_regions.is_empty() {
+        return bands;
+    }
+
+    // 1. TOP INTRO CREDIT CARD:
+    // Collect credit anchors starting near the top of the page (first anchor y < 900)
+    // and chain any additional credit anchors within 650px vertically (max bottom <= 2400).
+    let mut top_candidates: Vec<&OcrRegion> = card_regions
+        .iter()
+        .copied()
+        .filter(|r| (r.bbox.y as u32) < 2200)
+        .collect();
+    top_candidates.sort_by_key(|r| r.bbox.y);
+    if let Some(first_top) = top_candidates.first() {
+        let chain_top = first_top.bbox.y as u32;
+        if chain_top < 900 {
+            let mut chain_bottom = first_top.bbox.bottom() as u32;
+            let mut chain_count = 1usize;
+            for r in top_candidates.iter().skip(1) {
+                let ry = r.bbox.y as u32;
+                let separated_by_gutter = ry > chain_bottom + 24
+                    && find_uniform_gutter_down(img, chain_bottom, ry, 20).is_some();
+                if !separated_by_gutter
+                    && ry <= chain_bottom.saturating_add(650)
+                    && (r.bbox.bottom() as u32) <= 2400
+                {
+                    chain_bottom = chain_bottom.max(r.bbox.bottom() as u32);
+                    chain_count += 1;
+                } else {
+                    break;
+                }
+            }
+            if chain_count >= 3 && chain_bottom.saturating_sub(chain_top) >= 160 {
+                let search_end = (chain_bottom + 320).min(h);
+                if let Some(gutter_y) =
+                    find_uniform_gutter_down(img, chain_bottom.saturating_add(4), search_end, 10)
+                {
+                    bands.intro_bottom_y = Some(gutter_y);
+                }
+            }
+        }
+    }
+
+    let intro_floor = bands.intro_bottom_y.unwrap_or(0);
+
+    // 2. BOTTOM OUTRO CREDIT CARD:
+    // Collect credit anchors near the bottom of the page (within last 2400px), excluding
+    // standalone `ecomix.com` publisher lines from the card anchor chain so we cleanly find
+    // the gutter right above the dark outro card, then optionally wipe `ecomix.com` above it.
+    let min_outro_y = h.saturating_sub(2400).max(intro_floor);
+    let mut bot_candidates: Vec<&OcrRegion> = card_regions
+        .iter()
+        .copied()
+        .filter(|r| {
+            let y = r.bbox.y as u32;
+            y >= min_outro_y && !r.text.to_ascii_lowercase().contains("ecomix")
+        })
+        .collect();
+    bot_candidates.sort_by_key(|r| std::cmp::Reverse(r.bbox.bottom()));
+    if let Some(last_bot) = bot_candidates.first() {
+        let chain_bottom = last_bot.bbox.bottom() as u32;
+        if chain_bottom > h.saturating_sub(900) {
+            let mut chain_top = last_bot.bbox.y as u32;
+            let mut chain_count = 1usize;
+            for r in bot_candidates.iter().skip(1) {
+                let rb = r.bbox.bottom() as u32;
+                let separated_by_gutter = chain_top > rb + 24
+                    && find_uniform_gutter_down(img, rb, chain_top, 20).is_some();
+                if !separated_by_gutter
+                    && rb.saturating_add(750) >= chain_top
+                    && (r.bbox.y as u32) >= min_outro_y
+                {
+                    chain_top = chain_top.min(r.bbox.y as u32);
+                    chain_count += 1;
+                } else {
+                    break;
+                }
+            }
+            if chain_count >= 3 && chain_bottom.saturating_sub(chain_top) >= 160 {
+                let search_start = chain_top.saturating_sub(420).max(intro_floor);
+                if let Some(gutter_y) = find_uniform_gutter_up(img, search_start, chain_top, 10) {
+                    bands.outro_top_y = Some(gutter_y);
+                    // Also check for raw publisher watermark (`ecomix.com` + Hangul logo) sitting
+                    // in the white gutter within 400px above `gutter_y`.
+                    for r in &credit_regions {
+                        if r.text.to_ascii_lowercase().contains("ecomix") {
+                            let ry = r.bbox.y as u32;
+                            if ry < gutter_y && gutter_y.saturating_sub(ry) <= 420 {
+                                let wipe_top = ry.saturating_sub(130).max(intro_floor);
+                                if let Some(clean_y) =
+                                    find_uniform_gutter_up(img, wipe_top.saturating_sub(80), wipe_top, 6)
+                                {
+                                    bands.pre_outro_wipe = Some((clean_y, gutter_y));
+                                } else {
+                                    bands.pre_outro_wipe = Some((wipe_top, gutter_y));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    bands
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BrandingReplaceReport {
+    pub intro_replaced: bool,
+    pub outro_replaced: bool,
+    pub pills_replaced: usize,
+    pub visual_logos_replaced: usize,
+}
+
+/// Optional callback invoked to inpaint the artwork portion of a mid-page scanlator pill.
+/// Receives `(image, target_art_rect, context_bounds)` and returns `true` if handled.
+pub type PillInpaintFn<'a> = &'a mut dyn FnMut(&mut RgbImage, BBox, BBox) -> bool;
+
+fn cached_templates_for_dir(branding_dir: &Path) -> Vec<crate::template::VisualLogoTemplate> {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<crate::template::VisualLogoTemplate>>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = branding_dir.to_path_buf();
+    if let Ok(guard) = cache.lock() {
+        if let Some(found) = guard.get(&key) {
+            return found.clone();
+        }
+    }
+    let loaded = crate::template::load_logo_templates(branding_dir);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, loaded.clone());
+    }
+    loaded
+}
+
+/// Detect and replace ALL raw scanlator credits/logos on `img`:
+/// 1. Full-width top intro warning/promo card -> replaced with Ryukomik `banner.png`.
+/// 2. Full-width bottom outro credit card -> replaced with Ryukomik `banner.png`.
+/// 3. Mid-page scanlator badge/ribbon pills (e.g. ThunderScans purple hexagon + ribbon,
+///    MistScans/LuaComic/Luster/KenComics pills) -> erased cleanly via LaMa and replaced with Ryukomik `watermark.png`.
+/// 4. Textless visual logo emblems (`vortex-red-template.png` & `templates/*.png`) -> detected via
+///    multi-scale ZNCC visual template matching and seamlessly reconstructed via LaMa ONNX.
+pub fn replace_scanlator_branding(
+    img: &mut RgbImage,
+    ocr: &OcrResult,
+    logo_path: &Path,
+    banner_path: &Path,
+) -> BrandingReplaceReport {
+    replace_scanlator_branding_with_inpaint(img, ocr, logo_path, banner_path, None)
+}
+
+/// Same as `replace_scanlator_branding`, optionally using an external inpaint callback (e.g. LaMa ONNX)
+/// to seamlessly reconstruct panel artwork underneath mid-page scanlator pills and textless visual logos.
+pub fn replace_scanlator_branding_with_inpaint(
+    img: &mut RgbImage,
+    ocr: &OcrResult,
+    logo_path: &Path,
+    banner_path: &Path,
+    mut inpaint_fn: Option<PillInpaintFn<'_>>,
+) -> BrandingReplaceReport {
+    let mut report = BrandingReplaceReport::default();
+    let (w, h) = img.dimensions();
+    if w < 100 || h < 100 {
+        return report;
+    }
+
+    let credit_regions: Vec<&OcrRegion> = ocr
+        .regions
+        .iter()
+        .filter(|r| confirmed_credit(&r.text))
+        .collect();
+
+    let mut intro_bottom_y = 0u32;
+    let mut outro_top_y = h;
+    let mut replaced_boxes: Vec<BBox> = Vec::new();
+    let prepared_logo = load_trimmed_outlined_logo(logo_path);
+
+    if !credit_regions.is_empty() {
+        let bands = detect_credit_card_bands(img, ocr);
+        intro_bottom_y = bands.intro_bottom_y.unwrap_or(0);
+        outro_top_y = bands.outro_top_y.unwrap_or(h);
+
+        // 1. TOP INTRO CREDIT CARD
+        if let Some(y_end) = bands.intro_bottom_y {
+            paint_ryukomik_banner_region(img, 0, y_end, banner_path);
+            report.intro_replaced = true;
+        }
+
+        // 2. BOTTOM OUTRO CREDIT CARD (+ optional raw publisher wipe in white gutter above it)
+        if let Some((w1, w2)) = bands.pre_outro_wipe {
+            if w2 > w1 && w2 <= h {
+                let gutter_px = *img.get_pixel(0, w1.min(h - 1));
+                for y in w1..w2 {
+                    for x in 0..w {
+                        img.put_pixel(x, y, gutter_px);
+                    }
+                }
+            }
+        }
+        if let Some(y_start) = bands.outro_top_y {
+            paint_ryukomik_banner_region(img, y_start, h, banner_path);
+            report.outro_replaced = true;
+        }
+
+        // 3. MID-PAGE SCANLATOR BADGES / RIBBON PILLS / FLOATING WATERMARKS
+        let mut mid_items: Vec<(BBox, String)> = credit_regions
+            .iter()
+            .filter(|r| {
+                let y = r.bbox.y as u32;
+                let b = r.bbox.bottom() as u32;
+                let in_pre_wipe = bands
+                    .pre_outro_wipe
+                    .is_some_and(|(w1, w2)| y >= w1 && b <= w2);
+                y >= intro_bottom_y && b <= outro_top_y && !in_pre_wipe
+            })
+            .map(|r| (r.bbox, r.text.trim().to_string()))
+            .collect();
+        mid_items.sort_by_key(|(b, _)| (b.y, b.x));
+
+        let mut merged_pills: Vec<(BBox, String)> = Vec::new();
+        for (b, txt) in mid_items {
+            if let Some((last_box, last_txt)) = merged_pills.last_mut() {
+                let y_gap = b.y - last_box.bottom();
+                let x_near = (b.x - last_box.right()).max(last_box.x - b.right()) < 160;
+                if y_gap <= 50 && x_near {
+                    *last_box = last_box.union(&b);
+                    if !txt.is_empty() {
+                        last_txt.push(' ');
+                        last_txt.push_str(&txt);
+                    }
+                    continue;
+                }
+            }
+            merged_pills.push((b, txt));
+        }
+
+        for (pill_text_box, cluster_text) in merged_pills {
+            if pill_text_box.width < 20 || pill_text_box.height < 8 {
+                continue;
+            }
+            if replace_midpage_credit_item(
+                img,
+                pill_text_box,
+                &cluster_text,
+                prepared_logo.as_ref(),
+                &mut inpaint_fn,
+            ) {
+                report.pills_replaced += 1;
+                replaced_boxes.push(pill_text_box.expand(96, 48, w, h));
+            }
+        }
+    }
+
+    // 4. TEXTLESS VISUAL TEMPLATE MATCHING (e.g. Vortex red emblem & custom templates/*.png)
+    if let Some(branding_dir) = banner_path.parent().or_else(|| logo_path.parent()) {
+        if branding_dir.is_dir() {
+            let templates = cached_templates_for_dir(branding_dir);
+            if !templates.is_empty() {
+                let visual_hits = crate::template::detect_visual_logos(
+                    img,
+                    &templates,
+                    intro_bottom_y,
+                    outro_top_y,
+                );
+                for hit in visual_hits {
+                    let already_handled = replaced_boxes.iter().any(|rb| {
+                        let ix1 = rb.x.max(hit.bbox.x);
+                        let iy1 = rb.y.max(hit.bbox.y);
+                        let ix2 = rb.right().min(hit.bbox.right());
+                        let iy2 = rb.bottom().min(hit.bbox.bottom());
+                        ix2 > ix1 && iy2 > iy1
+                    });
+                    if already_handled {
+                        continue;
+                    }
+                    let pad = hit.bbox.expand(8, 8, w, h);
+                    let stamp_over = if hit.kind == crate::template::TemplateMatchKind::ColorPatch
+                        && hit.bbox.width >= 130
+                    {
+                        prepared_logo.as_ref()
+                    } else {
+                        None
+                    };
+                    if erase_visual_logo_rect(img, pad, stamp_over, &mut inpaint_fn) {
+                        report.visual_logos_replaced += 1;
+                        replaced_boxes.push(pad);
+                    }
+                }
+            }
+        }
+    }
+
+    report
+}
+
+/// Legacy wrapper kept for backwards compatibility.
+pub fn erase_scanlator_pills(img: &mut RgbImage, ocr: &OcrResult) -> usize {
+    let rep = replace_scanlator_branding(
+        img,
+        ocr,
+        Path::new("assets/branding/watermark.png"),
+        Path::new("assets/branding/banner.png"),
+    );
+    rep.pills_replaced + usize::from(rep.intro_replaced) + usize::from(rep.outro_replaced)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MidpageCreditKind {
+    /// Floating 2-line / translucent decorative watermark (e.g. `RINKO` + `COMICS.COM`, `OMICS.COM`, `MIeS.COM`)
+    FloatingWatermark,
+    /// Compact 1-line opaque badge pill with small left emblem (e.g. orange `RINKOCOMICS.COM` pill)
+    CompactPill,
+    /// Wide opaque ribbon/hexagon badge pill (e.g. ThunderScans purple hexagon + 2-line ribbon)
+    WidePill,
+}
+
+fn classify_midpage_credit(text_box: BBox, cluster_text: &str) -> MidpageCreditKind {
+    let lc = cluster_text.trim().to_ascii_lowercase();
+    let compact_no_ws: String = lc.chars().filter(|c| !c.is_whitespace()).collect();
+    let is_wide_phrase = lc.contains("read")
+        || lc.contains("thunder")
+        || lc.contains("luacomic")
+        || lc.contains("mistscans")
+        || lc.contains("mist scans")
+        || lc.contains("asura")
+        || lc.contains("vortex")
+        || lc.contains("reaper")
+        || lc.contains("flame")
+        || lc.contains("luster")
+        || lc.contains("ken");
+    if is_wide_phrase {
+        return MidpageCreditKind::WidePill;
+    }
+    // Single-line compact domain pill like `RINKOCOMICS.COM` (no spaces, height <= 28)
+    if compact_no_ws.contains("rinkocomics") && text_box.height <= 28 {
+        return MidpageCreditKind::CompactPill;
+    }
+    // Stacked decorative watermark (`RINKO COMICS.COM`) or partial fragment (`COMICS.COM`, `OMICS.COM`, `MIeS.COM`, `RINKO`)
+    let is_floating = lc.contains("rinko")
+        || lc.contains("rinkc")
+        || lc.contains("inko")
+        || lc == "rink"
+        || compact_no_ws == "comics.com"
+        || compact_no_ws == "omics.com"
+        || compact_no_ws == "mies.com";
+    if is_floating {
+        return MidpageCreditKind::FloatingWatermark;
+    }
+    if text_box.height <= 28 && !lc.contains(' ') {
+        MidpageCreditKind::CompactPill
+    } else {
+        MidpageCreditKind::WidePill
+    }
+}
+
+/// Sample a 4px ring strictly outside `[x1..x2, y1..y2)` and return `(median_rgb, max_channel_std)`.
+fn sample_ring_uniformity(
+    img: &RgbImage,
+    x1: u32,
+    y1: u32,
+    x2: u32,
+    y2: u32,
+) -> Option<([u8; 3], f32)> {
+    let (w, h) = img.dimensions();
+    let rx1 = x1.saturating_sub(4);
+    let ry1 = y1.saturating_sub(4);
+    let rx2 = (x2 + 4).min(w);
+    let ry2 = (y2 + 4).min(h);
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+    for y in ry1..ry2 {
+        for x in rx1..rx2 {
+            if x >= x1 && x < x2 && y >= y1 && y < y2 {
+                continue;
+            }
+            let p = img.get_pixel(x, y);
+            rs.push(p[0]);
+            gs.push(p[1]);
+            bs.push(p[2]);
+        }
+    }
+    if rs.len() < 16 {
+        return None;
+    }
+    let ch_std = |vals: &[u8]| -> f32 {
+        let mean = vals.iter().map(|&v| v as f32).sum::<f32>() / vals.len() as f32;
+        let var = vals
+            .iter()
+            .map(|&v| {
+                let d = v as f32 - mean;
+                d * d
+            })
+            .sum::<f32>()
+            / vals.len() as f32;
+        var.sqrt()
+    };
+    let max_std = ch_std(&rs).max(ch_std(&gs)).max(ch_std(&bs));
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = rs.len() / 2;
+    Some(([rs[mid], gs[mid], bs[mid]], max_std))
+}
+
+fn fill_row_outside_average(img: &mut RgbImage, ty: u32, span_x1: u32, span_x2: u32, fallback: [u8; 3]) {
+    let w = img.width();
+    let (mut sr, mut sg, mut sb, mut n) = (0u64, 0u64, 0u64, 0u64);
+    for x in (0..w).step_by(4) {
+        if x >= span_x1 && x < span_x2 {
+            continue;
+        }
+        let p = img.get_pixel(x, ty);
+        sr += p[0] as u64;
+        sg += p[1] as u64;
+        sb += p[2] as u64;
+        n += 1;
+    }
+    let fill = if n > 0 {
+        Rgb([(sr / n) as u8, (sg / n) as u8, (sb / n) as u8])
+    } else {
+        Rgb(fallback)
+    };
+    for x in span_x1..span_x2 {
+        img.put_pixel(x, ty, fill);
+    }
+}
+
+/// Handle a mid-page scanlator credit item:
+/// - Floating translucent watermarks (`RINKO COMICS.COM`): cleanly flat-erase ONLY when sitting on a
+///   uniform gutter/background (`std <= 18.0`); leave untouched if overlapping hair/face/bubble borders.
+/// - Panel-edge badge pills (`RINKOCOMICS.COM`, `EN-THUNDERSCANS.COM`, etc.): detect BOTH top and
+///   bottom gutters + crisp dark panel borders, inpaint the panel art side with LaMa ONNX, and stamp
+///   Ryukomik's logo cleanly in place.
+fn replace_midpage_credit_item(
+    img: &mut RgbImage,
+    text_box: BBox,
+    cluster_text: &str,
+    logo: Option<&RgbaImage>,
+    inpaint_fn: &mut Option<PillInpaintFn<'_>>,
+) -> bool {
+    let (w, h) = img.dimensions();
+    let kind = classify_midpage_credit(text_box, cluster_text);
+
+    if kind == MidpageCreditKind::FloatingWatermark {
+        let lc = cluster_text.trim().to_ascii_lowercase();
+        let is_bottom_line_only = text_box.height <= 26
+            && (lc.contains("omics.com") || lc.contains("comics.com") || lc.contains("mies.com"))
+            && !lc.contains("rink");
+        let wm_x1 = (text_box.x - if is_bottom_line_only { 38 } else { 18 }).max(0) as u32;
+        let wm_x2 = (text_box.right() + 18).min(w as i32) as u32;
+        let wm_y1 = (text_box.y - if is_bottom_line_only { 48 } else { 14 }).max(0) as u32;
+        let wm_y2 = (text_box.bottom() + 14).min(h as i32) as u32;
+        if wm_x2 <= wm_x1 + 10 || wm_y2 <= wm_y1 + 10 {
+            return false;
+        }
+        // Only erase floating watermarks sitting cleanly on uniform gutters/backgrounds.
+        // Leave watermarks overlapping hair/faces/spiky bubbles untouched to avoid damaging art.
+        if let Some((fill_rgb, max_std)) = sample_ring_uniformity(img, wm_x1, wm_y1, wm_x2, wm_y2) {
+            if max_std <= 18.0 {
+                for y in wm_y1..wm_y2 {
+                    for x in wm_x1..wm_x2 {
+                        img.put_pixel(x, y, Rgb(fill_rgb));
+                    }
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    let (pad_l, pad_r, pad_t, pad_b) = match kind {
+        MidpageCreditKind::CompactPill => (88, 28, 36, 30),
+        MidpageCreditKind::WidePill => (128, 64, 42, 42),
+        MidpageCreditKind::FloatingWatermark => unreachable!(),
+    };
+    let pill_x1 = (text_box.x - pad_l).max(0) as u32;
+    let pill_x2 = (text_box.right() + pad_r).min(w as i32) as u32;
+    let pill_y1 = (text_box.y - pad_t).max(0) as u32;
+    let pill_y2 = (text_box.bottom() + pad_b).min(h as i32) as u32;
+    if pill_x2 <= pill_x1 + 10 || pill_y2 <= pill_y1 + 10 {
+        return false;
+    }
+
+    let mid_y = (text_box.center_y() as u32).clamp(pill_y1, pill_y2);
+
+    // Detect clean horizontal gutter (pure white or black) at the BOTTOM of the pill
+    // (badges straddling a panel's bottom border, e.g. ThunderScans).
+    let mut bottom_gutter_start_y = pill_y2;
+    let mut bottom_gutter_rgb = [255u8, 255, 255];
+    {
+        let mut run_len = 0u32;
+        let mut run_start = pill_y2;
+        let mut run_color: Option<[u8; 3]> = None;
+        let scan_end = (pill_y2 + 18).min(h);
+        for y in mid_y..scan_end {
+            if let Some(bg) = row_gutter_color_outside_span(img, y, pill_x1, pill_x2) {
+                if run_color == Some(bg) {
+                    run_len += 1;
+                } else {
+                    run_color = Some(bg);
+                    run_start = y;
+                    run_len = 1;
+                }
+                if run_len >= 6 {
+                    bottom_gutter_start_y = run_start.min(pill_y2);
+                    bottom_gutter_rgb = bg;
+                    break;
+                }
+            } else {
+                run_len = 0;
+                run_color = None;
+            }
+        }
+    }
+
+    // Detect clean horizontal gutter (pure white or black) at the TOP of the pill
+    // (badges straddling a panel's top border, e.g. orange RINKOCOMICS.COM pill).
+    let mut top_gutter_end_y = pill_y1;
+    let mut top_gutter_rgb = [255u8, 255, 255];
+    {
+        let mut run_len = 0u32;
+        let mut run_bottom = pill_y1;
+        let mut run_color: Option<[u8; 3]> = None;
+        let scan_start = pill_y1.saturating_sub(18);
+        for y in (scan_start..=mid_y.min(h.saturating_sub(1))).rev() {
+            if let Some(bg) = row_gutter_color_outside_span(img, y, pill_x1, pill_x2) {
+                if run_color == Some(bg) {
+                    run_len += 1;
+                } else {
+                    run_color = Some(bg);
+                    run_bottom = y + 1;
+                    run_len = 1;
+                }
+                if run_len >= 6 {
+                    top_gutter_end_y = run_bottom.max(pill_y1).min(pill_y2);
+                    top_gutter_rgb = bg;
+                    break;
+                }
+            } else {
+                run_len = 0;
+                run_color = None;
+            }
+        }
+    }
+
+    let has_bottom_gutter = bottom_gutter_start_y < pill_y2;
+    let has_top_gutter = top_gutter_end_y > pill_y1;
+
+    // 1. Fill bottom gutter & restore dark panel border directly ABOVE it
+    let mut art_bottom_y = bottom_gutter_start_y;
+    if has_bottom_gutter {
+        for y in bottom_gutter_start_y..pill_y2 {
+            for x in pill_x1..pill_x2 {
+                img.put_pixel(x, y, Rgb(bottom_gutter_rgb));
+            }
+        }
+        let border_scan_start = bottom_gutter_start_y.saturating_sub(7).max(pill_y1);
+        let mut found_border = false;
+        let mut lowest_border_y = bottom_gutter_start_y;
+        for y in (border_scan_start..bottom_gutter_start_y).rev() {
+            if let Some(border_rgb) = row_dark_border_outside_span(img, y, pill_x1, pill_x2) {
+                for x in pill_x1..pill_x2 {
+                    img.put_pixel(x, y, Rgb(border_rgb));
+                }
+                if !found_border {
+                    lowest_border_y = y;
+                    found_border = true;
+                }
+                art_bottom_y = y;
+            } else if found_border || bottom_gutter_start_y - y >= 3 {
+                break;
+            }
+        }
+        if found_border && lowest_border_y + 1 < bottom_gutter_start_y {
+            for ty in (lowest_border_y + 1)..bottom_gutter_start_y {
+                fill_row_outside_average(img, ty, pill_x1, pill_x2, bottom_gutter_rgb);
+            }
+        }
+    }
+
+    // 2. Fill top gutter & restore dark panel border directly BELOW it
+    let mut art_top_y = top_gutter_end_y;
+    if has_top_gutter {
+        for y in pill_y1..top_gutter_end_y {
+            for x in pill_x1..pill_x2 {
+                img.put_pixel(x, y, Rgb(top_gutter_rgb));
+            }
+        }
+        let border_scan_end = (top_gutter_end_y + 7).min(art_bottom_y);
+        let mut found_border = false;
+        let mut highest_border_y = top_gutter_end_y;
+        for y in top_gutter_end_y..border_scan_end {
+            if let Some(border_rgb) = row_dark_border_outside_span(img, y, pill_x1, pill_x2) {
+                for x in pill_x1..pill_x2 {
+                    img.put_pixel(x, y, Rgb(border_rgb));
+                }
+                if !found_border {
+                    highest_border_y = y;
+                    found_border = true;
+                }
+                art_top_y = y + 1;
+            } else if found_border || y - top_gutter_end_y >= 2 {
+                break;
+            }
+        }
+        if found_border && highest_border_y > top_gutter_end_y {
+            for ty in top_gutter_end_y..highest_border_y {
+                fill_row_outside_average(img, ty, pill_x1, pill_x2, top_gutter_rgb);
+            }
+        }
+    }
+
+    // 3. Reconstruct artwork region strictly inside `[art_top_y..art_bottom_y)`.
+    //    Context bounds are capped at panel borders so white gutter NEVER bleeds into artwork.
+    if art_bottom_y > art_top_y + 4 {
+        let art_rect = BBox::new(
+            pill_x1 as i32,
+            art_top_y as i32,
+            (pill_x2 - pill_x1) as i32,
+            (art_bottom_y - art_top_y) as i32,
+        );
+        let ctx_top = if has_top_gutter { art_top_y } else { 0 };
+        let ctx_bot = if has_bottom_gutter { art_bottom_y } else { h };
+        let ctx_bounds = BBox::new(0, ctx_top as i32, w as i32, ctx_bot.saturating_sub(ctx_top) as i32);
+        let handled = inpaint_fn
+            .as_deref_mut()
+            .is_some_and(|f| f(img, art_rect, ctx_bounds));
+
+        if !handled {
+            // Fallback row-bleed reconstruction (sample from panel art side, never from gutter side!)
+            let ref_y = if has_top_gutter && !has_bottom_gutter {
+                (art_bottom_y + 2).min(h.saturating_sub(1))
+            } else {
+                art_top_y.saturating_sub(2)
+            };
+            for y in art_top_y..art_bottom_y {
+                for x in pill_x1..pill_x2 {
+                    let edge_px = *img.get_pixel(x, ref_y);
+                    let left_px = if pill_x1 > 2 {
+                        Some(*img.get_pixel(pill_x1 - 2, y))
+                    } else {
+                        None
+                    };
+                    let right_px = if pill_x2 + 2 < w {
+                        Some(*img.get_pixel(pill_x2 + 2, y))
+                    } else {
+                        None
+                    };
+                    let px = match (left_px, right_px) {
+                        (Some(l), Some(r)) => {
+                            let tx = (x - pill_x1) as f32 / (pill_x2 - pill_x1).max(1) as f32;
+                            let hr = l[0] as f32 * (1.0 - tx) + r[0] as f32 * tx;
+                            let hg = l[1] as f32 * (1.0 - tx) + r[1] as f32 * tx;
+                            let hb = l[2] as f32 * (1.0 - tx) + r[2] as f32 * tx;
+                            Rgb([
+                                (edge_px[0] as f32 * 0.65 + hr * 0.35).round().clamp(0.0, 255.0) as u8,
+                                (edge_px[1] as f32 * 0.65 + hg * 0.35).round().clamp(0.0, 255.0) as u8,
+                                (edge_px[2] as f32 * 0.65 + hb * 0.35).round().clamp(0.0, 255.0) as u8,
+                            ])
+                        }
+                        (None, Some(r)) => Rgb([
+                            (edge_px[0] as f32 * 0.65 + r[0] as f32 * 0.35).round().clamp(0.0, 255.0) as u8,
+                            (edge_px[1] as f32 * 0.65 + r[1] as f32 * 0.35).round().clamp(0.0, 255.0) as u8,
+                            (edge_px[2] as f32 * 0.65 + r[2] as f32 * 0.35).round().clamp(0.0, 255.0) as u8,
+                        ]),
+                        _ => edge_px,
+                    };
+                    img.put_pixel(x, y, px);
+                }
+            }
+        }
+    }
+
+    // 4. Composite Ryukomik logo cleanly centered over the replaced badge pill footprint
+    if let Some(logo) = logo {
+        let target_w = ((pill_x2 - pill_x1) as f32 * 0.78).round().clamp(160.0, 290.0) as u32;
+        let target_h = ((pill_y2 - pill_y1) as f32 * 0.92).round().clamp(44.0, 100.0) as u32;
+        let scale = (target_w as f32 / logo.width() as f32)
+            .min(target_h as f32 / logo.height() as f32)
+            .min(1.0);
+        let nw = ((logo.width() as f32 * scale).round() as u32).max(1);
+        let nh = ((logo.height() as f32 * scale).round() as u32).max(1);
+        let scaled = imageops::resize(logo, nw, nh, FilterType::Lanczos3);
+
+        let cx = (pill_x1 + pill_x2) / 2;
+        let cy = (pill_y1 + pill_y2) / 2;
+        let ox = cx.saturating_sub(nw / 2).min(w.saturating_sub(nw));
+        let oy = cy.saturating_sub(nh / 2).min(h.saturating_sub(nh));
+        alpha_blend_rgba(img, &scaled, ox, oy, 0.96);
+    }
+    true
+}
+
+/// Erase a visually matched textless raw logo box (e.g. Vortex red emblem or custom PNG template),
+/// preserving any top/bottom white/black gutters and dark panel borders, and reconstructing artwork
+/// underneath using LaMa ONNX (`inpaint_fn`) with a safe row-bleed fallback.
+fn erase_visual_logo_rect(
+    img: &mut RgbImage,
+    rect: BBox,
+    logo: Option<&RgbaImage>,
+    inpaint_fn: &mut Option<PillInpaintFn<'_>>,
+) -> bool {
+    let (w, h) = img.dimensions();
+    let b = rect.clamp(w, h);
+    if b.width < 12 || b.height < 12 {
+        return false;
+    }
+    let x1 = b.x as u32;
+    let y1 = b.y as u32;
+    let x2 = b.right() as u32;
+    let y2 = b.bottom() as u32;
+    let mid_y = ((y1 + y2) / 2).clamp(y1, y2);
+
+    // Check bottom gutter
+    let mut bottom_gutter_start_y = y2;
+    let mut bottom_gutter_rgb = [255u8, 255, 255];
+    {
+        let mut run_len = 0u32;
+        let mut run_start = y2;
+        let mut run_color: Option<[u8; 3]> = None;
+        for y in mid_y..(y2 + 12).min(h) {
+            if let Some(bg) = row_gutter_color_outside_span(img, y, x1, x2) {
+                if run_color == Some(bg) {
+                    run_len += 1;
+                } else {
+                    run_color = Some(bg);
+                    run_start = y;
+                    run_len = 1;
+                }
+                if run_len >= 5 {
+                    bottom_gutter_start_y = run_start.min(y2);
+                    bottom_gutter_rgb = bg;
+                    break;
+                }
+            } else {
+                run_len = 0;
+                run_color = None;
+            }
+        }
+    }
+
+    // Check top gutter
+    let mut top_gutter_end_y = y1;
+    let mut top_gutter_rgb = [255u8, 255, 255];
+    {
+        let mut run_len = 0u32;
+        let mut run_bottom = y1;
+        let mut run_color: Option<[u8; 3]> = None;
+        for y in (y1.saturating_sub(12)..=mid_y.min(h.saturating_sub(1))).rev() {
+            if let Some(bg) = row_gutter_color_outside_span(img, y, x1, x2) {
+                if run_color == Some(bg) {
+                    run_len += 1;
+                } else {
+                    run_color = Some(bg);
+                    run_bottom = y + 1;
+                    run_len = 1;
+                }
+                if run_len >= 5 {
+                    top_gutter_end_y = run_bottom.max(y1).min(y2);
+                    top_gutter_rgb = bg;
+                    break;
+                }
+            } else {
+                run_len = 0;
+                run_color = None;
+            }
+        }
+    }
+
+    let has_bottom_gutter = bottom_gutter_start_y < y2;
+    let has_top_gutter = top_gutter_end_y > y1;
+
+    let mut art_bottom_y = bottom_gutter_start_y;
+    if has_bottom_gutter {
+        for y in bottom_gutter_start_y..y2 {
+            for x in x1..x2 {
+                img.put_pixel(x, y, Rgb(bottom_gutter_rgb));
+            }
+        }
+        let scan_start = bottom_gutter_start_y.saturating_sub(6).max(y1);
+        for y in (scan_start..bottom_gutter_start_y).rev() {
+            if let Some(border_rgb) = row_dark_border_outside_span(img, y, x1, x2) {
+                for x in x1..x2 {
+                    img.put_pixel(x, y, Rgb(border_rgb));
+                }
+                art_bottom_y = y;
+            } else if bottom_gutter_start_y - y >= 3 {
+                break;
+            }
+        }
+    }
+
+    let mut art_top_y = top_gutter_end_y;
+    if has_top_gutter {
+        for y in y1..top_gutter_end_y {
+            for x in x1..x2 {
+                img.put_pixel(x, y, Rgb(top_gutter_rgb));
+            }
+        }
+        let scan_end = (top_gutter_end_y + 6).min(art_bottom_y);
+        for y in top_gutter_end_y..scan_end {
+            if let Some(border_rgb) = row_dark_border_outside_span(img, y, x1, x2) {
+                for x in x1..x2 {
+                    img.put_pixel(x, y, Rgb(border_rgb));
+                }
+                art_top_y = y + 1;
+            } else if y - top_gutter_end_y >= 2 {
+                break;
+            }
+        }
+    }
+
+    if art_bottom_y > art_top_y + 4 {
+        let art_rect = BBox::new(
+            x1 as i32,
+            art_top_y as i32,
+            (x2 - x1) as i32,
+            (art_bottom_y - art_top_y) as i32,
+        );
+        let ctx_top = if has_top_gutter { art_top_y } else { 0 };
+        let ctx_bot = if has_bottom_gutter { art_bottom_y } else { h };
+        let ctx_bounds = BBox::new(0, ctx_top as i32, w as i32, ctx_bot.saturating_sub(ctx_top) as i32);
+        let handled = inpaint_fn
+            .as_deref_mut()
+            .is_some_and(|f| f(img, art_rect, ctx_bounds));
+        if !handled {
+            if let Some((fill_rgb, max_std)) = sample_ring_uniformity(img, x1, art_top_y, x2, art_bottom_y) {
+                if max_std <= 28.0 {
+                    for y in art_top_y..art_bottom_y {
+                        for x in x1..x2 {
+                            img.put_pixel(x, y, Rgb(fill_rgb));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(logo) = logo {
+        let target_w = ((x2 - x1) as f32 * 0.78).round().clamp(140.0, 260.0) as u32;
+        let target_h = ((y2 - y1) as f32 * 0.88).round().clamp(40.0, 92.0) as u32;
+        let scale = (target_w as f32 / logo.width() as f32)
+            .min(target_h as f32 / logo.height() as f32)
+            .min(1.0);
+        let nw = ((logo.width() as f32 * scale).round() as u32).max(1);
+        let nh = ((logo.height() as f32 * scale).round() as u32).max(1);
+        let scaled = imageops::resize(logo, nw, nh, FilterType::Lanczos3);
+        let cx = (x1 + x2) / 2;
+        let cy = (y1 + y2) / 2;
+        let ox = cx.saturating_sub(nw / 2).min(w.saturating_sub(nw));
+        let oy = cy.saturating_sub(nh / 2).min(h.saturating_sub(nh));
+        alpha_blend_rgba(img, &scaled, ox, oy, 0.96);
+    }
+    true
+}
+
+/// Fill `[y_start, y_end)` with clean dark studio backdrop and center Ryukomik's `banner.png`.
+fn paint_ryukomik_banner_region(
+    img: &mut RgbImage,
+    y_start: u32,
+    y_end: u32,
+    banner_path: &Path,
+) {
+    let (w, h) = img.dimensions();
+    let y1 = y_start.min(h);
+    let y2 = y_end.min(h);
+    if y2 <= y1 + 16 {
+        return;
+    }
+    let region_h = y2 - y1;
+    // Match dark Ryukomik banner backdrop (#09070f)
+    let bg = Rgb([9, 7, 15]);
+    for y in y1..y2 {
+        for x in 0..w {
+            img.put_pixel(x, y, bg);
+        }
+    }
+
+    if let Ok(opened) = image::open(banner_path) {
+        let banner = opened.to_rgb8();
+        let scale = (w as f32 / banner.width() as f32).min(region_h as f32 / banner.height() as f32);
+        let nw = ((banner.width() as f32 * scale).round() as u32).clamp(1, w);
+        let nh = ((banner.height() as f32 * scale).round() as u32).clamp(1, region_h);
+        let resized = imageops::resize(&banner, nw, nh, FilterType::Lanczos3);
+        let ox = (w - nw) / 2;
+        let oy = y1 + (region_h - nh) / 2;
+        imageops::replace(img, &resized, ox as i64, oy as i64);
+    }
+}
+
+fn find_uniform_gutter_down(img: &RgbImage, start_y: u32, end_y: u32, min_rows: u32) -> Option<u32> {
+    let mut run = 0u32;
+    let mut run_start = start_y;
+    for y in start_y..end_y.min(img.height()) {
+        if is_full_row_uniform(img, y) {
+            if run == 0 {
+                run_start = y;
+            }
+            run += 1;
+            if run >= min_rows {
+                return Some(run_start);
+            }
+        } else {
+            run = 0;
+        }
+    }
+    None
+}
+
+fn find_uniform_gutter_up(img: &RgbImage, start_y: u32, end_y: u32, min_rows: u32) -> Option<u32> {
+    let mut run = 0u32;
+    let mut run_bottom = end_y;
+    for y in (start_y..end_y.min(img.height())).rev() {
+        if is_full_row_uniform(img, y) {
+            if run == 0 {
+                run_bottom = y + 1;
+            }
+            run += 1;
+            if run >= min_rows {
+                return Some(run_bottom);
+            }
+        } else {
+            run = 0;
+        }
+    }
+    None
+}
+
+fn is_full_row_uniform(img: &RgbImage, y: u32) -> bool {
+    let w = img.width();
+    if w == 0 || y >= img.height() {
+        return false;
+    }
+    let mut all_white = true;
+    let mut all_black = true;
+    for x in (0..w).step_by(4) {
+        let p = img.get_pixel(x, y);
+        if p[0] < 244 || p[1] < 244 || p[2] < 244 {
+            all_white = false;
+        }
+        if p[0] > 18 || p[1] > 18 || p[2] > 18 {
+            all_black = false;
+        }
+        if !all_white && !all_black {
+            return false;
+        }
+    }
+    all_white || all_black
+}
+
+/// Check if pixels on row `y` OUTSIDE `[span_x1, span_x2)` are uniform white or black gutter.
+fn row_gutter_color_outside_span(
+    img: &RgbImage,
+    y: u32,
+    span_x1: u32,
+    span_x2: u32,
+) -> Option<[u8; 3]> {
+    let w = img.width();
+    let mut samples = 0usize;
+    let mut all_white = true;
+    let mut all_black = true;
+    for x in (0..w).step_by(6) {
+        if x >= span_x1 && x < span_x2 {
+            continue;
+        }
+        let p = img.get_pixel(x, y);
+        samples += 1;
+        if p[0] < 242 || p[1] < 242 || p[2] < 242 {
+            all_white = false;
+        }
+        if p[0] > 18 || p[1] > 18 || p[2] > 18 {
+            all_black = false;
+        }
+        if !all_white && !all_black {
+            return None;
+        }
+    }
+    if samples < 8 {
+        return None;
+    }
+    if all_white {
+        Some([255, 255, 255])
+    } else if all_black {
+        Some([0, 0, 0])
+    } else {
+        None
+    }
+}
+
+/// Check if pixels on row `y` OUTSIDE `[span_x1, span_x2)` form a dark panel border line
+/// (at least 85% of sampled pixels dark with luma <= 55).
+fn row_dark_border_outside_span(
+    img: &RgbImage,
+    y: u32,
+    span_x1: u32,
+    span_x2: u32,
+) -> Option<[u8; 3]> {
+    let w = img.width();
+    let mut samples = 0usize;
+    let mut dark = 0usize;
+    let (mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64);
+    for x in (0..w).step_by(6) {
+        if x >= span_x1 && x < span_x2 {
+            continue;
+        }
+        let p = img.get_pixel(x, y);
+        samples += 1;
+        let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+        if luma <= 55.0 {
+            dark += 1;
+            sr += p[0] as u64;
+            sg += p[1] as u64;
+            sb += p[2] as u64;
+        }
+    }
+    if samples >= 8 && dark * 100 >= samples * 85 {
+        let d = dark.max(1) as u64;
+        Some([(sr / d) as u8, (sg / d) as u8, (sb / d) as u8])
+    } else {
+        None
+    }
+}
+
+fn load_trimmed_outlined_logo(logo_path: &Path) -> Option<RgbaImage> {
+    let raw = image::open(logo_path).ok()?.to_rgba8();
+    let (w, h) = raw.dimensions();
+    let (mut min_x, mut max_x) = (w, 0u32);
+    let (mut min_y, mut max_y) = (h, 0u32);
+    for y in 0..h {
+        for x in 0..w {
+            if raw.get_pixel(x, y)[3] > 0 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if min_x > max_x || min_y > max_y {
+        return Some(raw);
+    }
+    let trimmed =
+        imageops::crop_imm(&raw, min_x, min_y, max_x - min_x + 1, max_y - min_y + 1).to_image();
+    // Add crisp dark outline (3px) around logo
+    let (tw, th) = trimmed.dimensions();
+    let pad = 6u32;
+    let mut canvas = RgbaImage::from_pixel(tw + pad * 2, th + pad * 2, Rgba([0, 0, 0, 0]));
+    imageops::overlay(&mut canvas, &trimmed, pad as i64, pad as i64);
+    let mut outlined = RgbaImage::from_pixel(canvas.width(), canvas.height(), Rgba([0, 0, 0, 0]));
+    let r = 3i32;
+    for y in 0..canvas.height() {
+        for x in 0..canvas.width() {
+            let mut max_a = 0u8;
+            'outer: for dy in -r..=r {
+                let ny = y as i32 + dy;
+                if ny < 0 || ny >= canvas.height() as i32 {
+                    continue;
+                }
+                for dx in -r..=r {
+                    if dx * dx + dy * dy > r * r {
+                        continue;
+                    }
+                    let nx = x as i32 + dx;
+                    if nx < 0 || nx >= canvas.width() as i32 {
+                        continue;
+                    }
+                    let a = canvas.get_pixel(nx as u32, ny as u32)[3];
+                    if a > max_a {
+                        max_a = a;
+                        if max_a == 255 {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            if max_a > 16 {
+                outlined.put_pixel(x, y, Rgba([0, 0, 0, max_a]));
+            }
+        }
+    }
+    imageops::overlay(&mut outlined, &canvas, 0, 0);
+    Some(outlined)
+}
+
+fn alpha_blend_rgba(dst: &mut RgbImage, src: &RgbaImage, ox: u32, oy: u32, opacity: f32) {
+    let (dw, dh) = dst.dimensions();
+    for ly in 0..src.height() {
+        let dy = oy + ly;
+        if dy >= dh {
+            continue;
+        }
+        for lx in 0..src.width() {
+            let dx = ox + lx;
+            if dx >= dw {
+                continue;
+            }
+            let p = src.get_pixel(lx, ly);
+            let a = (p[3] as f32 / 255.0) * opacity;
+            if a <= 0.005 {
+                continue;
+            }
+            let bg = dst.get_pixel(dx, dy);
+            let r = (bg[0] as f32 * (1.0 - a) + p[0] as f32 * a).round().clamp(0.0, 255.0) as u8;
+            let g = (bg[1] as f32 * (1.0 - a) + p[1] as f32 * a).round().clamp(0.0, 255.0) as u8;
+            let b = (bg[2] as f32 * (1.0 - a) + p[2] as f32 * a).round().clamp(0.0, 255.0) as u8;
+            dst.put_pixel(dx, dy, Rgb([r, g, b]));
+        }
+    }
+}
+
+/// Apply branding cleanly: replace raw scanlator credits/pills first, then stamp corner logo
+/// only if an outro banner wasn't already placed at the bottom (prevents double-stamping!).
+pub fn apply_full_page_branding(
+    img: &mut RgbImage,
+    ocr: &OcrResult,
+    logo_cfg: &LogoStampConfig,
+    banner_path: &Path,
+) -> BrandingReplaceReport {
+    apply_full_page_branding_with_inpaint(img, ocr, logo_cfg, banner_path, None)
+}
+
+/// Apply branding cleanly using an optional external inpaint callback (e.g. LaMa ONNX)
+/// for mid-page scanlator pill removal.
+pub fn apply_full_page_branding_with_inpaint(
+    img: &mut RgbImage,
+    ocr: &OcrResult,
+    logo_cfg: &LogoStampConfig,
+    banner_path: &Path,
+    inpaint_fn: Option<PillInpaintFn<'_>>,
+) -> BrandingReplaceReport {
+    // Always erase raw scanlator credits/pills/visual logos via LaMa on EVERY strip,
+    // but only stamp Ryukomik's mid-page watermark when `logo_cfg.enabled` is true (sparse cadence).
+    let effective_logo_path = if logo_cfg.enabled {
+        logo_cfg.logo_path.as_path()
+    } else {
+        Path::new("")
+    };
+    let report = replace_scanlator_branding_with_inpaint(
+        img,
+        ocr,
+        effective_logo_path,
+        banner_path,
+        inpaint_fn,
+    );
+    if !report.outro_replaced
+        && report.pills_replaced == 0
+        && report.visual_logos_replaced == 0
+        && logo_cfg.enabled
+    {
+        let _ = stamp_logo_in_memory(img, logo_cfg);
+    }
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evascans_dialogue_sentence_is_not_false_positive_credit() {
+        assert!(!confirmed_credit("Eva scans the room carefully"));
+        assert!(!confirmed_credit("Eva scans"));
+        assert!(confirmed_credit("EVASCANS"));
+        assert!(confirmed_credit("EvaScans.org"));
+        assert!(confirmed_credit("LUACOMIC.ORG"));
+        assert!(confirmed_credit("KEN COMICS"));
+        assert!(confirmed_credit("Read only at ThunderScans.com"));
+        assert!(confirmed_credit("YOU CAN READ THE CHAPTER ON: EN-THUNDERSCANS.COM"));
+        assert!(confirmed_credit("READER THAT DOES NOT SUPPORT OUR WEBSITE"));
+        assert!(confirmed_credit("RINKO"));
+        assert!(confirmed_credit("RINKC"));
+        assert!(confirmed_credit("COMICS.COM"));
+        assert!(confirmed_credit("OMICS.COM"));
+        assert!(confirmed_credit("MIeS.COM"));
+        assert!(confirmed_credit("RINKOCOMICS.COM"));
+    }
+
+    #[test]
+    fn floating_rinko_erased_on_white_gutter_and_preserved_on_complex_art() {
+        let mut img = RgbImage::from_pixel(400, 320, Rgb([255, 255, 255]));
+        // Draw a fake watermark on white gutter at y=40..95
+        for y in 40..95 {
+            for x in 30..190 {
+                img.put_pixel(x, y, Rgb([210, 170, 150]));
+            }
+        }
+        // Draw complex high-contrast hair/art in bottom half (y=160..320) with another watermark at y=200..255
+        for y in 160..320 {
+            for x in 0..400 {
+                let stripe = if (x + y * 3) % 11 < 5 { 35 } else { 220 };
+                img.put_pixel(x, y, Rgb([stripe, stripe / 2, stripe / 3]));
+            }
+        }
+        let orig_hair_px = *img.get_pixel(100, 225);
+
+        let ocr = OcrResult {
+            width: 400,
+            height: 320,
+            region_count: 4,
+            regions: vec![
+                OcrRegion {
+                    id: "r1".into(),
+                    text: "RINKO".into(),
+                    confidence: 1.0,
+                    bbox: BBox::new(30, 40, 160, 36),
+                    polygon: vec![],
+                    angle_deg: 0.0,
+                },
+                OcrRegion {
+                    id: "r2".into(),
+                    text: "COMICS.COM".into(),
+                    confidence: 1.0,
+                    bbox: BBox::new(32, 78, 158, 18),
+                    polygon: vec![],
+                    angle_deg: 0.0,
+                },
+                OcrRegion {
+                    id: "r3".into(),
+                    text: "RINKO".into(),
+                    confidence: 1.0,
+                    bbox: BBox::new(30, 200, 160, 36),
+                    polygon: vec![],
+                    angle_deg: 0.0,
+                },
+                OcrRegion {
+                    id: "r4".into(),
+                    text: "COMICS.COM".into(),
+                    confidence: 1.0,
+                    bbox: BBox::new(32, 238, 158, 18),
+                    polygon: vec![],
+                    angle_deg: 0.0,
+                },
+            ],
+            seconds: 0.0,
+            peak_rss_mb: 0.0,
+            backend: "test".into(),
+        };
+
+        let rep = replace_scanlator_branding(
+            &mut img,
+            &ocr,
+            Path::new("../../assets/branding/watermark.png"),
+            Path::new("../../assets/branding/banner.png"),
+        );
+        // Only the white-gutter watermark should be erased (not the one on hair/complex art)
+        assert_eq!(rep.pills_replaced, 1);
+        assert_eq!(*img.get_pixel(100, 65), Rgb([255, 255, 255]));
+        assert_eq!(*img.get_pixel(100, 225), orig_hair_px);
+    }
+
+    #[test]
+    fn top_panel_pill_preserves_border_and_pink_panel_below() {
+        let mut img = RgbImage::from_pixel(600, 260, Rgb([255, 255, 255]));
+        // Black top panel border at y=90..93, pink panel art at y=93..260
+        for y in 90..93 {
+            for x in 0..600 {
+                img.put_pixel(x, y, Rgb([12, 12, 12]));
+            }
+        }
+        for y in 93..260 {
+            for x in 0..600 {
+                img.put_pixel(x, y, Rgb([244, 185, 192]));
+            }
+        }
+        // Fake orange pill straddling y=78..132, x=20..235
+        for y in 78..132 {
+            for x in 20..235 {
+                img.put_pixel(x, y, Rgb([240, 110, 30]));
+            }
+        }
+        let ocr = OcrResult {
+            width: 600,
+            height: 260,
+            region_count: 1,
+            regions: vec![OcrRegion {
+                id: "p1".into(),
+                text: "RINKOCOMICS.COM".into(),
+                confidence: 1.0,
+                bbox: BBox::new(88, 102, 132, 20),
+                polygon: vec![],
+                angle_deg: 0.0,
+            }],
+            seconds: 0.0,
+            peak_rss_mb: 0.0,
+            backend: "test".into(),
+        };
+        let rep = replace_scanlator_branding(
+            &mut img,
+            &ocr,
+            Path::new("nonexistent-logo.png"),
+            Path::new("nonexistent-banner.png"),
+        );
+        assert_eq!(rep.pills_replaced, 1);
+        // Gutter above border must be white
+        assert_eq!(*img.get_pixel(120, 82), Rgb([255, 255, 255]));
+        // Top panel border at y=91 must be dark black
+        let bpx = img.get_pixel(120, 91);
+        assert!(bpx[0] < 30 && bpx[1] < 30 && bpx[2] < 30, "border lost: {bpx:?}");
+        // Pink panel below border at y=120 must be pink, NOT white!
+        let ppx = img.get_pixel(120, 120);
+        assert!(ppx[0] > 210 && ppx[1] < 210 && ppx[2] < 215, "pink art overwritten: {ppx:?}");
+    }
+
+    #[test]
+    fn midpage_pill_preserves_white_gutter_below_panel_border() {
+        let sample = Path::new("../../samples/real-page/p2-mid-pill.png");
+        let logo = Path::new("../../assets/branding/watermark.png");
+        let banner = Path::new("../../assets/branding/banner.png");
+        if !sample.is_file() || !logo.is_file() {
+            return;
+        }
+        let mut img = image::open(sample).unwrap().to_rgb8();
+        let (w, h) = img.dimensions();
+        let ocr = OcrResult {
+            width: w,
+            height: h,
+            region_count: 2,
+            regions: vec![
+                OcrRegion {
+                    id: "r1".into(),
+                    text: "YOU CAN READ THE CHAPTER ON:".into(),
+                    confidence: 0.99,
+                    bbox: BBox::new(145, 126, 198, 17),
+                    polygon: vec![],
+                    angle_deg: 0.0,
+                },
+                OcrRegion {
+                    id: "r2".into(),
+                    text: "EN-THUNDERSCANS.COM".into(),
+                    confidence: 1.0,
+                    bbox: BBox::new(143, 141, 200, 17),
+                    polygon: vec![],
+                    angle_deg: 0.0,
+                },
+            ],
+            seconds: 0.0,
+            peak_rss_mb: 0.0,
+            backend: "test".into(),
+        };
+        let rep = replace_scanlator_branding(&mut img, &ocr, logo, banner);
+        assert_eq!(rep.pills_replaced, 1);
+        // Bottom-left corner under the pill footprint in the white gutter MUST be pure white, not black!
+        let px = img.get_pixel(60, 192);
+        assert!(
+            px[0] > 240 && px[1] > 240 && px[2] > 240,
+            "expected pure white gutter under pill, got {:?}",
+            px
+        );
+        let _ = img.save("../../samples/real-page/p2-mid-pill-after.png");
+    }
+
+    #[test]
+    fn mistscans_pills_detected_including_ocr_to_typo() {
+        assert!(confirmed_credit("MistScans.io"));
+        assert!(confirmed_credit("MistScans.to"));
+        assert!(confirmed_credit("MistScans"));
+        assert!(confirmed_credit("Mist Scans.to"));
+        assert_eq!(
+            classify_midpage_credit(BBox::new(10, 500, 140, 22), "MistScans.to"),
+            MidpageCreditKind::WidePill
+        );
+    }
+}

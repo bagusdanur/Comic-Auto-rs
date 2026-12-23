@@ -1,0 +1,547 @@
+use crate::tiling::{deduplicate_regions, retry_better, tile_ranges};
+use anyhow::{Context, Result, anyhow};
+use comic_core::{BBox, OcrRegion, OcrResult, resource::SystemSnapshot};
+use image::{RgbImage, imageops::{self, FilterType}};
+use ort::session::{Session, builder::GraphOptimizationLevel};
+use ort::value::Tensor;
+use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use tracing::{debug, info, warn};
+
+const DET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+const DET_STD: [f32; 3] = [0.229, 0.224, 0.225];
+
+#[derive(Debug, Clone)]
+pub struct OcrEngineConfig {
+    pub det_model_path: PathBuf,
+    pub rec_model_path: PathBuf,
+    pub dict_path: PathBuf,
+    pub cls_model_path: Option<PathBuf>,
+    pub intra_threads: usize,
+    pub tile_height: u32,
+    pub tile_overlap: u32,
+    pub retry_confidence_below: f32,
+    pub det_limit_side_len: u32,
+    pub det_thresh: f32,
+    pub det_box_thresh: f32,
+    pub det_unclip_ratio: f32,
+    pub rec_img_height: u32,
+    pub rec_max_width: u32,
+    pub idle_unload_after: Duration,
+}
+
+impl Default for OcrEngineConfig {
+    fn default() -> Self {
+        Self {
+            det_model_path: PathBuf::from("models/ocr/det.onnx"),
+            rec_model_path: PathBuf::from("models/ocr/rec.onnx"),
+            dict_path: PathBuf::from("models/ocr/dict.txt"),
+            cls_model_path: None,
+            intra_threads: 2,
+            tile_height: 1600,
+            tile_overlap: 200,
+            retry_confidence_below: 0.75,
+            det_limit_side_len: 1600,
+            det_thresh: 0.28,
+            det_box_thresh: 0.45,
+            det_unclip_ratio: 1.65,
+            rec_img_height: 48,
+            rec_max_width: 640,
+            idle_unload_after: Duration::from_secs(180),
+        }
+    }
+}
+
+struct LoadedModels {
+    det: Session,
+    rec: Session,
+    dict: Vec<String>,
+    last_used: Instant,
+}
+
+/// Lazy-loading, idle-unloading ONNX Runtime OCR engine (PP-OCRv4/v5 DBNet + CRNN/SVTR).
+/// Eliminates the 800MB+ idle memory tax of Python PaddleOCR / resident_ocr.py.
+pub struct OcrEngine {
+    cfg: OcrEngineConfig,
+    models: Mutex<Option<LoadedModels>>,
+}
+
+impl OcrEngine {
+    pub fn new(cfg: OcrEngineConfig) -> Self {
+        Self {
+            cfg,
+            models: Mutex::new(None),
+        }
+    }
+
+    pub fn models_present(&self) -> bool {
+        self.cfg.det_model_path.is_file()
+            && self.cfg.rec_model_path.is_file()
+            && self.cfg.dict_path.is_file()
+    }
+
+    /// Release ONNX sessions if idle past `idle_unload_after`. Call from a periodic housekeeping task.
+    pub fn unload_if_idle(&self) -> bool {
+        let mut guard = self.models.lock();
+        if let Some(ref loaded) = *guard {
+            if loaded.last_used.elapsed() >= self.cfg.idle_unload_after {
+                info!("Unloading idle OCR ONNX sessions to free RAM");
+                *guard = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn force_unload(&self) {
+        *self.models.lock() = None;
+    }
+
+    fn ensure_loaded<'a>(
+        cfg: &OcrEngineConfig,
+        slot: &'a mut Option<LoadedModels>,
+    ) -> Result<&'a mut LoadedModels> {
+        if slot.is_none() {
+            if !cfg.det_model_path.is_file() {
+                return Err(anyhow!(
+                    "OCR det ONNX model missing at {}",
+                    cfg.det_model_path.display()
+                ));
+            }
+            if !cfg.rec_model_path.is_file() {
+                return Err(anyhow!(
+                    "OCR rec ONNX model missing at {}",
+                    cfg.rec_model_path.display()
+                ));
+            }
+            if !cfg.dict_path.is_file() {
+                return Err(anyhow!(
+                    "OCR character dictionary missing at {}",
+                    cfg.dict_path.display()
+                ));
+            }
+            info!(
+                det = %cfg.det_model_path.display(),
+                rec = %cfg.rec_model_path.display(),
+                threads = cfg.intra_threads,
+                "Loading ONNX OCR sessions"
+            );
+            let env = comic_core::shared_ort_env()?;
+            let det = Session::builder(&env)
+                .map_err(|e| anyhow!("{e}"))?
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .map_err(|e| anyhow!("{e}"))?
+                .with_intra_threads(cfg.intra_threads)
+                .map_err(|e| anyhow!("{e}"))?
+                .commit_from_file(&cfg.det_model_path)
+                .map_err(|e| {
+                    anyhow!(
+                        "failed to load det model {}: {e}",
+                        cfg.det_model_path.display()
+                    )
+                })?;
+            let rec = Session::builder(&env)
+                .map_err(|e| anyhow!("{e}"))?
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .map_err(|e| anyhow!("{e}"))?
+                .with_intra_threads(cfg.intra_threads)
+                .map_err(|e| anyhow!("{e}"))?
+                .commit_from_file(&cfg.rec_model_path)
+                .map_err(|e| {
+                    anyhow!(
+                        "failed to load rec model {}: {e}",
+                        cfg.rec_model_path.display()
+                    )
+                })?;
+
+            let dict_raw = std::fs::read_to_string(&cfg.dict_path)
+                .with_context(|| format!("failed to read dict {}", cfg.dict_path.display()))?;
+            let mut dict = vec![String::new()]; // index 0 = CTC blank
+            for line in dict_raw.lines() {
+                dict.push(line.trim_end_matches('\r').to_string());
+            }
+            // PP-OCR models append space at the end of dictionary
+            dict.push(" ".to_string());
+
+            *slot = Some(LoadedModels {
+                det,
+                rec,
+                dict,
+                last_used: Instant::now(),
+            });
+        }
+        let loaded = slot.as_mut().unwrap();
+        loaded.last_used = Instant::now();
+        Ok(loaded)
+    }
+
+    /// Run full-page tiled OCR on an in-memory RGB image.
+    pub fn recognize_page(&self, img: &RgbImage) -> Result<OcrResult> {
+        let started = Instant::now();
+        let (width, height) = img.dimensions();
+        let ranges = tile_ranges(height, self.cfg.tile_height, self.cfg.tile_overlap);
+
+        let mut guard = self.models.lock();
+        let loaded = Self::ensure_loaded(&self.cfg, &mut guard)?;
+
+        let mut all_regions: Vec<OcrRegion> = Vec::new();
+        let mut next_idx = 1usize;
+
+        for (top, bottom) in ranges {
+            let tile_h = bottom - top;
+            let tile = imageops::crop_imm(img, 0, top, width, tile_h).to_image();
+            let boxes = detect_boxes_dbnet(
+                &mut loaded.det,
+                &tile,
+                self.cfg.det_limit_side_len,
+                self.cfg.det_thresh,
+                self.cfg.det_box_thresh,
+                self.cfg.det_unclip_ratio,
+            )?;
+            debug!(top, bottom, count = boxes.len(), "Tile DBNet detections");
+
+            for local_box in boxes {
+                let global_box = BBox::new(
+                    local_box.x,
+                    local_box.y + top as i32,
+                    local_box.width,
+                    local_box.height,
+                )
+                .clamp(width, height);
+                if global_box.width < 4 || global_box.height < 4 {
+                    continue;
+                }
+
+                let crop = imageops::crop_imm(
+                    img,
+                    global_box.x as u32,
+                    global_box.y as u32,
+                    global_box.width as u32,
+                    global_box.height as u32,
+                )
+                .to_image();
+
+                let (mut text, mut conf) = recognize_crop(
+                    &mut loaded.rec,
+                    &loaded.dict,
+                    &crop,
+                    self.cfg.rec_img_height,
+                    self.cfg.rec_max_width,
+                )?;
+
+                // Low-confidence tight-crop retry (mirrors `translate_test.py`)
+                if conf < self.cfg.retry_confidence_below && !text.is_empty() {
+                    let tight_box = global_box.expand(4, 4, width, height);
+                    if tight_box.width >= 6 && tight_box.height >= 6 {
+                        let tight_crop = imageops::crop_imm(
+                            img,
+                            tight_box.x as u32,
+                            tight_box.y as u32,
+                            tight_box.width as u32,
+                            tight_box.height as u32,
+                        )
+                        .to_image();
+                        if let Ok((retry_text, retry_conf)) = recognize_crop(
+                            &mut loaded.rec,
+                            &loaded.dict,
+                            &tight_crop,
+                            self.cfg.rec_img_height,
+                            self.cfg.rec_max_width,
+                        ) {
+                            let old_letters =
+                                text.chars().filter(|c| c.is_alphanumeric()).count();
+                            let new_letters =
+                                retry_text.chars().filter(|c| c.is_alphanumeric()).count();
+                            if retry_better(new_letters, retry_conf, old_letters, conf) {
+                                text = retry_text;
+                                conf = retry_conf;
+                            }
+                        }
+                    }
+                }
+
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                all_regions.push(OcrRegion {
+                    id: format!("ocr-{:04}", next_idx),
+                    text: trimmed.to_string(),
+                    confidence: conf,
+                    bbox: global_box,
+                    polygon: vec![
+                        [global_box.x, global_box.y],
+                        [global_box.right(), global_box.y],
+                        [global_box.right(), global_box.bottom()],
+                        [global_box.x, global_box.bottom()],
+                    ],
+                    angle_deg: 0.0,
+                });
+                next_idx += 1;
+            }
+        }
+
+        loaded.last_used = Instant::now();
+        drop(guard);
+
+        let deduped = deduplicate_regions(all_regions);
+        let snap = SystemSnapshot::capture();
+        let seconds = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+
+        Ok(OcrResult {
+            width,
+            height,
+            region_count: deduped.len(),
+            seconds,
+            peak_rss_mb: (snap.process_rss_mb * 10.0).round() / 10.0,
+            backend: "onnx-ppocr-rust".to_string(),
+            regions: deduped,
+        })
+    }
+}
+
+/// Run DBNet text detection on one tile and return pixel bounding boxes.
+fn detect_boxes_dbnet(
+    session: &mut Session,
+    tile: &RgbImage,
+    limit_side_len: u32,
+    thresh: f32,
+    box_thresh: f32,
+    unclip_ratio: f32,
+) -> Result<Vec<BBox>> {
+    let (src_w, src_h) = tile.dimensions();
+    let max_side = src_w.max(src_h).max(1);
+    let ratio = if max_side > limit_side_len {
+        limit_side_len as f32 / max_side as f32
+    } else {
+        1.0
+    };
+    let resize_w = (((src_w as f32 * ratio).round() as u32).max(32) + 16) / 32 * 32;
+    let resize_h = (((src_h as f32 * ratio).round() as u32).max(32) + 16) / 32 * 32;
+    let resize_w = resize_w.max(32);
+    let resize_h = resize_h.max(32);
+
+    let resized = if resize_w == src_w && resize_h == src_h {
+        tile.clone()
+    } else {
+        imageops::resize(tile, resize_w, resize_h, FilterType::Triangle)
+    };
+
+    // Build NCHW float32 tensor [1, 3, resize_h, resize_w]
+    let hw = (resize_w as usize) * (resize_h as usize);
+    let mut input_data = vec![0.0f32; 3 * hw];
+    let raw = resized.as_raw();
+    for i in 0..hw {
+        let r = raw[i * 3] as f32 / 255.0;
+        let g = raw[i * 3 + 1] as f32 / 255.0;
+        let b = raw[i * 3 + 2] as f32 / 255.0;
+        input_data[i] = (r - DET_MEAN[0]) / DET_STD[0];
+        input_data[hw + i] = (g - DET_MEAN[1]) / DET_STD[1];
+        input_data[2 * hw + i] = (b - DET_MEAN[2]) / DET_STD[2];
+    }
+
+    let tensor = Tensor::from_array((
+        [1usize, 3, resize_h as usize, resize_w as usize],
+        input_data,
+    ))?;
+    let input_name = session
+        .inputs()
+        .first()
+        .map(|i| i.name().to_string())
+        .unwrap_or_else(|| "x".to_string());
+
+    let outputs = session.run(vec![(input_name, tensor)])?;
+    let (_, first_val) = outputs
+        .iter()
+        .next()
+        .ok_or_else(|| anyhow!("DBNet produced no output tensor"))?;
+    let (shape, probs) = first_val.try_extract_tensor::<f32>()?;
+    if shape.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let out_h = shape[shape.len() - 2] as usize;
+    let out_w = shape[shape.len() - 1] as usize;
+    if probs.len() < out_h * out_w {
+        return Ok(Vec::new());
+    }
+
+    let scale_x = src_w as f32 / out_w as f32;
+    let scale_y = src_h as f32 / out_h as f32;
+
+    // Extract connected components over probability map > thresh
+    let mut visited = vec![false; out_h * out_w];
+    let mut queue = VecDeque::new();
+    let mut boxes = Vec::new();
+
+    for y in 0..out_h {
+        for x in 0..out_w {
+            let idx = y * out_w + x;
+            if visited[idx] || probs[idx] <= thresh {
+                continue;
+            }
+            visited[idx] = true;
+            queue.push_back((x, y));
+
+            let (mut min_x, mut max_x) = (x, x);
+            let (mut min_y, mut max_y) = (y, y);
+            let mut sum_prob = 0.0f32;
+            let mut count = 0usize;
+
+            while let Some((cx, cy)) = queue.pop_front() {
+                let cidx = cy * out_w + cx;
+                sum_prob += probs[cidx];
+                count += 1;
+                min_x = min_x.min(cx);
+                max_x = max_x.max(cx);
+                min_y = min_y.min(cy);
+                max_y = max_y.max(cy);
+
+                for (nx, ny) in [
+                    (cx.wrapping_sub(1), cy),
+                    (cx + 1, cy),
+                    (cx, cy.wrapping_sub(1)),
+                    (cx, cy + 1),
+                ] {
+                    if nx < out_w && ny < out_h {
+                        let nidx = ny * out_w + nx;
+                        if !visited[nidx] && probs[nidx] > thresh {
+                            visited[nidx] = true;
+                            queue.push_back((nx, ny));
+                        }
+                    }
+                }
+            }
+
+            if count < 6 {
+                continue;
+            }
+            let mean_score = sum_prob / count as f32;
+            if mean_score < box_thresh {
+                continue;
+            }
+
+            let bw = (max_x - min_x + 1) as f32;
+            let bh = (max_y - min_y + 1) as f32;
+            if bw < 3.0 || bh < 3.0 {
+                continue;
+            }
+
+            // DBNet Vatti-style unclip approximation: d = area * unclip / perimeter
+            let area = bw * bh;
+            let perim = 2.0 * (bw + bh);
+            let expand = (area * (unclip_ratio - 1.0) / perim.max(1.0)).clamp(1.0, 14.0);
+
+            let x1 = ((min_x as f32 - expand) * scale_x).floor() as i32;
+            let y1 = ((min_y as f32 - expand) * scale_y).floor() as i32;
+            let x2 = ((max_x as f32 + 1.0 + expand) * scale_x).ceil() as i32;
+            let y2 = ((max_y as f32 + 1.0 + expand) * scale_y).ceil() as i32;
+
+            let bbox = BBox::new(x1, y1, x2 - x1, y2 - y1).clamp(src_w, src_h);
+            if bbox.width >= 6 && bbox.height >= 6 {
+                boxes.push(bbox);
+            }
+        }
+    }
+
+    Ok(boxes)
+}
+
+/// Run CRNN / SVTR text recognition on a cropped text line image.
+fn recognize_crop(
+    session: &mut Session,
+    dict: &[String],
+    crop: &RgbImage,
+    target_h: u32,
+    max_w: u32,
+) -> Result<(String, f32)> {
+    let (cw, ch) = crop.dimensions();
+    if cw == 0 || ch == 0 {
+        return Ok((String::new(), 0.0));
+    }
+    let aspect = cw as f32 / ch as f32;
+    let target_w = ((target_h as f32 * aspect).ceil() as u32).clamp(16, max_w);
+    let resized = imageops::resize(crop, target_w, target_h, FilterType::Triangle);
+
+    let hw = (target_w as usize) * (target_h as usize);
+    let mut input_data = vec![0.0f32; 3 * hw];
+    let raw = resized.as_raw();
+    for i in 0..hw {
+        // PP-OCR rec normalization: (pixel / 255.0 - 0.5) / 0.5 in BGR/RGB
+        input_data[i] = (raw[i * 3] as f32 / 255.0 - 0.5) * 2.0;
+        input_data[hw + i] = (raw[i * 3 + 1] as f32 / 255.0 - 0.5) * 2.0;
+        input_data[2 * hw + i] = (raw[i * 3 + 2] as f32 / 255.0 - 0.5) * 2.0;
+    }
+
+    let tensor = Tensor::from_array((
+        [1usize, 3, target_h as usize, target_w as usize],
+        input_data,
+    ))?;
+    let input_name = session
+        .inputs()
+        .first()
+        .map(|i| i.name().to_string())
+        .unwrap_or_else(|| "x".to_string());
+
+    let outputs = session.run(vec![(input_name, tensor)])?;
+    let (_, first_val) = outputs
+        .iter()
+        .next()
+        .ok_or_else(|| anyhow!("Rec ONNX produced no output tensor"))?;
+    let (shape, logits) = first_val.try_extract_tensor::<f32>()?;
+    if shape.len() != 3 {
+        warn!(?shape, "Unexpected rec output tensor rank");
+        return Ok((String::new(), 0.0));
+    }
+    let steps = shape[1] as usize;
+    let classes = shape[2] as usize;
+
+    // Greedy CTC decoding
+    let mut text = String::new();
+    let mut prev_idx = 0usize;
+    let mut conf_sum = 0.0f32;
+    let mut char_count = 0usize;
+
+    for t in 0..steps {
+        let row = &logits[t * classes..(t + 1) * classes];
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (c, &v) in row.iter().enumerate() {
+            if v > best_val {
+                best_val = v;
+                best_idx = c;
+            }
+        }
+        if best_idx != 0 && best_idx != prev_idx {
+            if let Some(ch) = dict.get(best_idx) {
+                text.push_str(ch);
+                // Convert logit to probability if not already softmaxed
+                let prob = if best_val >= 0.0 && best_val <= 1.0001 {
+                    best_val.clamp(0.0, 1.0)
+                } else {
+                    softmax_at(row, best_idx, best_val)
+                };
+                conf_sum += prob;
+                char_count += 1;
+            }
+        }
+        prev_idx = best_idx;
+    }
+
+    let mean_conf = if char_count > 0 {
+        conf_sum / char_count as f32
+    } else {
+        0.0
+    };
+    Ok((text, mean_conf))
+}
+
+fn softmax_at(row: &[f32], idx: usize, max_val: f32) -> f32 {
+    let denom: f32 = row.iter().map(|&v| (v - max_val).exp()).sum();
+    if denom <= 0.0 {
+        0.0
+    } else {
+        (row[idx] - max_val).exp() / denom
+    }
+}

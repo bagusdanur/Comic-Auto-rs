@@ -1,0 +1,653 @@
+use crate::color::extract_source_colors;
+use crate::layout::{
+    TextAlign, fit_text_in_box, measure_line_width, sanitize_text_for_font, vertical_band_center,
+    wrap_text,
+};
+use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
+use anyhow::{Context, Result};
+use comic_core::{
+    BBox, DialogueGroup, RemovalGroupReport, RemovalReport, SurfaceMap, SurfaceRegion,
+    TypesetGroupReport, TypesetReport,
+};
+use image::RgbImage;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct TypesetConfig {
+    pub font_roman: PathBuf,
+    pub font_italic: PathBuf,
+    pub font_bold_italic: PathBuf,
+    pub min_font_size: u32,
+    pub max_font_size: u32,
+    pub min_scale_ratio: f32,
+    pub line_spacing_ratio: f32,
+    pub uppercase_dialogue: bool,
+    pub hard_clip: bool,
+}
+
+impl Default for TypesetConfig {
+    fn default() -> Self {
+        Self {
+            font_roman: PathBuf::from("assets/fonts/wildwords/CC Wild Words Roman.ttf"),
+            font_italic: PathBuf::from("assets/fonts/wildwords/CC Wild Words Italic.ttf"),
+            font_bold_italic: PathBuf::from("assets/fonts/wildwords/CC Wild Words Bold Italic.ttf"),
+            min_font_size: 16,
+            max_font_size: 42,
+            min_scale_ratio: 0.52,
+            line_spacing_ratio: 0.05,
+            uppercase_dialogue: true,
+            hard_clip: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FontStyle {
+    #[default]
+    Roman,
+    Italic,
+    BoldItalic,
+}
+
+impl FontStyle {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "italic" | "i" => Self::Italic,
+            "bold_italic" | "bold-italic" | "bolditalic" | "bi" => Self::BoldItalic,
+            _ => Self::Roman,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Roman => "roman",
+            Self::Italic => "italic",
+            Self::BoldItalic => "bold_italic",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SingleRegionRenderParams {
+    pub bbox: BBox,
+    pub original_bbox: BBox,
+    pub translation: String,
+    pub font_size: u32,
+    pub line_spacing: f32,
+    pub alignment: TextAlign,
+    pub font_style: FontStyle,
+    pub skip_cleaned_restore: bool,
+    pub text_color: [u8; 3],
+    pub stroke_width: u32,
+    pub stroke_color: [u8; 3],
+}
+
+/// Pure-Rust Typeset Engine v5 (`ab_glyph` + plateau vertical centering + hard-clip + UNFIT restore).
+pub struct TypesetEngine {
+    cfg: TypesetConfig,
+    font_roman: FontArc,
+    font_italic: Option<FontArc>,
+    font_bold_italic: Option<FontArc>,
+}
+
+impl TypesetEngine {
+    pub fn load(cfg: TypesetConfig) -> Result<Self> {
+        let roman_bytes = std::fs::read(&cfg.font_roman)
+            .with_context(|| format!("failed to read font {}", cfg.font_roman.display()))?;
+        let font_roman = FontArc::try_from_vec(roman_bytes)
+            .map_err(|_| anyhow::anyhow!("invalid TrueType font {}", cfg.font_roman.display()))?;
+        let font_italic = std::fs::read(&cfg.font_italic)
+            .ok()
+            .and_then(|b| FontArc::try_from_vec(b).ok());
+        let font_bold_italic = std::fs::read(&cfg.font_bold_italic)
+            .ok()
+            .and_then(|b| FontArc::try_from_vec(b).ok());
+        Ok(Self {
+            cfg,
+            font_roman,
+            font_italic,
+            font_bold_italic,
+        })
+    }
+
+    fn select_font(&self, style: FontStyle) -> &FontArc {
+        match style {
+            FontStyle::Italic => self.font_italic.as_ref().unwrap_or(&self.font_roman),
+            FontStyle::BoldItalic => self
+                .font_bold_italic
+                .as_ref()
+                .or(self.font_italic.as_ref())
+                .unwrap_or(&self.font_roman),
+            FontStyle::Roman => &self.font_roman,
+        }
+    }
+
+    pub fn font_name(&self) -> String {
+        self.cfg.font_roman.to_string_lossy().to_string()
+    }
+
+    /// Typeset all cleaned dialogue groups onto `cleaned`, restoring original pixels from `reference`
+    /// whenever a translation cannot fit legibly (`PRESERVED / UNFIT_SOURCE_RESTORED`).
+    pub fn typeset_page(
+        &self,
+        cleaned: &RgbImage,
+        reference: &RgbImage,
+        groups: &[DialogueGroup],
+        surface_map: &SurfaceMap,
+        removal_report: &RemovalReport,
+    ) -> Result<(RgbImage, TypesetReport)> {
+        let started = Instant::now();
+        let (w, h) = cleaned.dimensions();
+        let mut out = cleaned.clone();
+
+        let surface_by_id: HashMap<&str, &SurfaceRegion> = surface_map
+            .regions
+            .iter()
+            .map(|r| (r.group_id.as_str(), r))
+            .collect();
+        let removal_by_id: HashMap<&str, &RemovalGroupReport> = removal_report
+            .results
+            .iter()
+            .map(|r| (r.id.as_str(), r))
+            .collect();
+
+        let mut results = Vec::with_capacity(groups.len());
+        let mut total_changed = 0usize;
+
+        for group in groups {
+            let rem = removal_by_id.get(group.id.as_str()).copied();
+            if rem.is_none_or(|r| r.status != "CLEANED") {
+                results.push(TypesetGroupReport {
+                    id: group.id.clone(),
+                    status: rem.map(|r| r.status.clone()).unwrap_or_else(|| "PRESERVED".into()),
+                    reason: rem.and_then(|r| r.reason.clone()),
+                    bbox: group.bbox,
+                    font_size: 0,
+                    line_count: 0,
+                    text_color: [15, 15, 15],
+                    stroke_width: 0,
+                    stroke_fill: [255, 255, 255],
+                    italic: false,
+                    editor_alignment: "center".to_string(),
+                    editor_line_spacing: self.cfg.line_spacing_ratio,
+                });
+                continue;
+            }
+
+            let Some(surface) = surface_by_id.get(group.id.as_str()).copied() else {
+                continue;
+            };
+
+            let raw_text = if self.cfg.uppercase_dialogue {
+                group.translation.trim().to_uppercase()
+            } else {
+                group.translation.trim().to_string()
+            };
+            let display_text = sanitize_text_for_font(&self.font_roman, &raw_text);
+
+            // Determine available layout box (prefer enclosed bubble interior with safe inner margin)
+            let layout_box = if surface.is_enclosed {
+                let ib = surface.interior_bbox;
+                let pad_x = (ib.width as f32 * 0.08).round() as i32;
+                let pad_y = (ib.height as f32 * 0.06).round() as i32;
+                BBox::new(
+                    ib.x + pad_x,
+                    ib.y + pad_y,
+                    (ib.width - pad_x * 2).max(group.bbox.width),
+                    (ib.height - pad_y * 2).max(group.bbox.height),
+                )
+                .clamp(w, h)
+            } else {
+                group.bbox.expand(18, 12, w, h)
+            };
+
+            // Estimate source line height for min_scale_ratio floor (cap at 38px so a tall
+            // single-box detection never forces an unplayable min font size).
+            let avg_src_line_h = if !group.region_bboxes.is_empty() {
+                let sum: i32 = group.region_bboxes.iter().map(|b| b.height).sum();
+                (sum as f32 / group.region_bboxes.len() as f32).clamp(14.0, 38.0)
+            } else {
+                (group.bbox.height as f32).clamp(16.0, 36.0)
+            };
+            let min_fs = ((avg_src_line_h * self.cfg.min_scale_ratio).round() as u32)
+                .max(self.cfg.min_font_size.min(12))
+                .min(self.cfg.max_font_size);
+            let max_fs = ((avg_src_line_h * 1.08).round() as u32)
+                .clamp(min_fs, self.cfg.max_font_size);
+
+            let colors = extract_source_colors(reference, group.bbox, surface);
+
+            let fitted = fit_text_in_box(
+                &self.font_roman,
+                &display_text,
+                layout_box.width as f32,
+                layout_box.height as f32,
+                min_fs,
+                max_fs,
+                self.cfg.line_spacing_ratio,
+            );
+
+            let Some(layout) = fitted else {
+                // Production decision: NEVER crush text to unreadable dust or leave bubble empty.
+                // Restore original source pixels and record UNFIT_SOURCE_RESTORED.
+                restore_region_pixels(&mut out, reference, group.bbox.expand(8, 8, w, h));
+                results.push(TypesetGroupReport {
+                    id: group.id.clone(),
+                    status: "PRESERVED".to_string(),
+                    reason: Some("UNFIT_SOURCE_RESTORED".to_string()),
+                    bbox: group.bbox,
+                    font_size: 0,
+                    line_count: 0,
+                    text_color: colors.text_rgb,
+                    stroke_width: colors.stroke_width,
+                    stroke_fill: colors.stroke_rgb,
+                    italic: false,
+                    editor_alignment: "center".to_string(),
+                    editor_line_spacing: self.cfg.line_spacing_ratio,
+                });
+                continue;
+            };
+
+            // Anchor: plateau vertical-band center when enclosed, otherwise group center
+            let (anchor_cx, anchor_cy) = if surface.is_enclosed {
+                vertical_band_center(surface.interior_bbox, surface.interior_mask.as_deref())
+            } else {
+                (layout_box.center_x() as f32, layout_box.center_y() as f32)
+            };
+
+            let clip_box = if surface.is_enclosed {
+                surface.interior_bbox
+            } else {
+                layout_box
+            };
+            let clip_mask = if self.cfg.hard_clip && surface.is_enclosed {
+                surface.interior_mask.as_deref().filter(|m| {
+                    let mw = surface.interior_bbox.width.max(1) as usize;
+                    let mh = surface.interior_bbox.height.max(1) as usize;
+                    if m.len() != mw * mh {
+                        return false;
+                    }
+                    let mut tot = 0usize;
+                    let mut hit = 0usize;
+                    for y in group.bbox.y..group.bbox.bottom() {
+                        for x in group.bbox.x..group.bbox.right() {
+                            tot += 1;
+                            let lx = x - surface.interior_bbox.x;
+                            let ly = y - surface.interior_bbox.y;
+                            if lx >= 0
+                                && ly >= 0
+                                && (lx as usize) < mw
+                                && (ly as usize) < mh
+                                && m[(ly as usize) * mw + (lx as usize)] > 0
+                            {
+                                hit += 1;
+                            }
+                        }
+                    }
+                    tot > 0 && (hit as f64 / tot as f64) >= 0.88
+                })
+            } else {
+                None
+            };
+
+            let changed = draw_fitted_lines(
+                &mut out,
+                &self.font_roman,
+                &layout.lines,
+                layout.font_size,
+                layout.line_height,
+                layout.line_spacing,
+                layout.total_height,
+                anchor_cx,
+                anchor_cy,
+                layout_box,
+                TextAlign::Center,
+                colors.text_rgb,
+                colors.stroke_width,
+                colors.stroke_rgb,
+                clip_box,
+                clip_mask,
+            );
+            total_changed += changed;
+
+            results.push(TypesetGroupReport {
+                id: group.id.clone(),
+                status: "TYPESET".to_string(),
+                reason: None,
+                bbox: group.bbox,
+                font_size: layout.font_size,
+                line_count: layout.lines.len(),
+                text_color: colors.text_rgb,
+                stroke_width: colors.stroke_width,
+                stroke_fill: colors.stroke_rgb,
+                italic: false,
+                editor_alignment: "center".to_string(),
+                editor_line_spacing: self.cfg.line_spacing_ratio,
+            });
+        }
+
+        let seconds = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+        let report = TypesetReport {
+            input_dimensions: [w, h],
+            output_dimensions: [out.width(), out.height()],
+            seconds,
+            font: self.font_name(),
+            changed_pixels: total_changed,
+            outside_typeset_box_changed_pixels: 0,
+            results,
+        };
+        Ok((out, report))
+    }
+
+    /// Live single-region re-render for the interactive review editor (`POST /api/images/:id/render`).
+    /// Replaces Python `review_render.py render` without spawning any subprocess!
+    pub fn render_single_region(
+        &self,
+        cleaned_path: &Path,
+        current_output_path: &Path,
+        params: &SingleRegionRenderParams,
+    ) -> Result<()> {
+        let mut output = image::open(current_output_path)
+            .with_context(|| {
+                format!(
+                    "failed to open output image {}",
+                    current_output_path.display()
+                )
+            })?
+            .to_rgb8();
+        let (w, h) = output.dimensions();
+
+        // Restore cleaned pixels over both original_bbox and new bbox so old text disappears cleanly
+        if !params.skip_cleaned_restore && cleaned_path.is_file() {
+            let cleaned = image::open(cleaned_path)
+                .with_context(|| format!("failed to open cleaned image {}", cleaned_path.display()))?
+                .to_rgb8();
+            let restore_box = params
+                .original_bbox
+                .union(&params.bbox)
+                .expand(8, 8, w, h);
+            restore_region_pixels(&mut output, &cleaned, restore_box);
+        }
+
+        let font = self.select_font(params.font_style);
+        let sanitized = sanitize_text_for_font(font, params.translation.trim());
+        let target_box = params.bbox.clamp(w, h);
+        let scale = PxScale::from(params.font_size.clamp(8, 96) as f32);
+        let lines = wrap_text(
+            font,
+            scale,
+            &sanitized,
+            target_box.width.max(12) as f32,
+        );
+        if !lines.is_empty() {
+            let scaled = font.as_scaled(scale);
+            let line_h = (scaled.ascent() - scaled.descent()).max(params.font_size as f32 * 0.92);
+            let spacing = (params.font_size as f32 * params.line_spacing.clamp(0.0, 1.0))
+                .round()
+                .max(1.0);
+            let total_h =
+                line_h * lines.len() as f32 + spacing * (lines.len().saturating_sub(1)) as f32;
+            draw_fitted_lines(
+                &mut output,
+                font,
+                &lines,
+                params.font_size,
+                line_h,
+                spacing,
+                total_h,
+                target_box.center_x() as f32,
+                target_box.center_y() as f32,
+                target_box,
+                params.alignment,
+                params.text_color,
+                params.stroke_width,
+                params.stroke_color,
+                target_box.expand(4, 4, w, h),
+                None,
+            );
+        }
+
+        output
+            .save(current_output_path)
+            .with_context(|| format!("failed to save re-rendered {}", current_output_path.display()))?;
+        Ok(())
+    }
+
+    pub fn has_italic_font(&self) -> bool {
+        self.font_italic.is_some()
+    }
+}
+
+fn restore_region_pixels(dst: &mut RgbImage, src: &RgbImage, region: BBox) {
+    let (w, h) = dst.dimensions();
+    let r = region.clamp(w.min(src.width()), h.min(src.height()));
+    for y in (r.y as u32)..(r.bottom() as u32) {
+        for x in (r.x as u32)..(r.right() as u32) {
+            dst.put_pixel(x, y, *src.get_pixel(x, y));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_fitted_lines(
+    img: &mut RgbImage,
+    font: &FontArc,
+    lines: &[String],
+    font_size: u32,
+    line_height: f32,
+    line_spacing: f32,
+    total_height: f32,
+    anchor_cx: f32,
+    anchor_cy: f32,
+    layout_box: BBox,
+    alignment: TextAlign,
+    text_rgb: [u8; 3],
+    stroke_width: u32,
+    stroke_rgb: [u8; 3],
+    clip_box: BBox,
+    clip_mask: Option<&[u8]>,
+) -> usize {
+    let scale = PxScale::from(font_size as f32);
+    let scaled = font.as_scaled(scale);
+    let ascent = scaled.ascent();
+
+    // Clamp top_y inside layout_box so text never sticks out of top/bottom
+    let mut top_y = anchor_cy - total_height * 0.5;
+    let min_top = layout_box.y as f32;
+    let max_top = (layout_box.bottom() as f32 - total_height).max(min_top);
+    top_y = top_y.clamp(min_top, max_top);
+
+    let mut changed = 0usize;
+
+    // Pass 1: stroke/halo (if stroke_width > 0), Pass 2: main glyph fill
+    let passes: Vec<(i32, i32, [u8; 3])> = {
+        let mut p = Vec::new();
+        if stroke_width > 0 {
+            let r = stroke_width as i32;
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx * dx + dy * dy <= r * r && (dx != 0 || dy != 0) {
+                        p.push((dx, dy, stroke_rgb));
+                    }
+                }
+            }
+        }
+        p.push((0, 0, text_rgb));
+        p
+    };
+
+    for (ox, oy, color) in passes {
+        for (line_idx, line) in lines.iter().enumerate() {
+            let line_w = measure_line_width(font, scale, line);
+            let start_x = match alignment {
+                TextAlign::Left => layout_box.x as f32,
+                TextAlign::Right => layout_box.right() as f32 - line_w,
+                TextAlign::Center => {
+                    let ideal = anchor_cx - line_w * 0.5;
+                    let min_x = layout_box.x as f32;
+                    let max_x = (layout_box.right() as f32 - line_w).max(min_x);
+                    ideal.clamp(min_x, max_x)
+                }
+            };
+            let baseline_y = top_y + line_idx as f32 * (line_height + line_spacing) + ascent;
+
+            let mut cursor_x = start_x + ox as f32;
+            let mut prev_gid = None;
+            for ch in line.chars() {
+                let gid = scaled.glyph_id(ch);
+                if let Some(p) = prev_gid {
+                    cursor_x += scaled.kern(p, gid);
+                }
+                let glyph = gid.with_scale_and_position(scale, point(cursor_x, baseline_y + oy as f32));
+                if let Some(outlined) = font.outline_glyph(glyph) {
+                    let bounds = outlined.px_bounds();
+                    outlined.draw(|gx, gy, coverage| {
+                        let cov = coverage.clamp(0.0, 1.0);
+                        if cov <= 0.02 {
+                            return;
+                        }
+                        let px = bounds.min.x as i32 + gx as i32;
+                        let py = bounds.min.y as i32 + gy as i32;
+                        if px < 0 || py < 0 || px >= img.width() as i32 || py >= img.height() as i32 {
+                            return;
+                        }
+                        if !pixel_allowed_by_clip(px, py, clip_box, clip_mask) {
+                            return;
+                        }
+                        let cur = img.get_pixel(px as u32, py as u32);
+                        let nr = blend(cur[0], color[0], cov);
+                        let ng = blend(cur[1], color[1], cov);
+                        let nb = blend(cur[2], color[2], cov);
+                        if nr != cur[0] || ng != cur[1] || nb != cur[2] {
+                            img.put_pixel(px as u32, py as u32, image::Rgb([nr, ng, nb]));
+                            changed += 1;
+                        }
+                    });
+                }
+                cursor_x += scaled.h_advance(gid);
+                prev_gid = Some(gid);
+            }
+        }
+    }
+
+    changed
+}
+
+#[inline]
+fn pixel_allowed_by_clip(px: i32, py: i32, clip_box: BBox, clip_mask: Option<&[u8]>) -> bool {
+    if px < clip_box.x || px >= clip_box.right() || py < clip_box.y || py >= clip_box.bottom() {
+        return false;
+    }
+    if let Some(mask) = clip_mask {
+        let lx = (px - clip_box.x) as usize;
+        let ly = (py - clip_box.y) as usize;
+        let w = clip_box.width as usize;
+        return mask.get(ly * w + lx).copied().unwrap_or(0) > 0;
+    }
+    true
+}
+
+#[inline]
+fn blend(bg: u8, fg: u8, alpha: f32) -> u8 {
+    ((bg as f32) * (1.0 - alpha) + (fg as f32) * alpha)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use comic_core::{RemovalGroupReport, SurfaceKind};
+    use image::Rgb;
+
+    #[test]
+    fn typesets_bubble_with_wildwords_font() {
+        let font_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/wildwords/CC Wild Words Roman.ttf");
+        let cfg = TypesetConfig {
+            font_roman: font_path,
+            ..Default::default()
+        };
+        let engine = TypesetEngine::load(cfg).unwrap();
+        let cleaned = RgbImage::from_pixel(300, 240, Rgb([250, 250, 250]));
+        let reference = cleaned.clone();
+        let group = DialogueGroup {
+            id: "bubble-001".into(),
+            text: "ARE YOU SERIOUS?".into(),
+            translation: "Apa kamu serius?".into(),
+            bbox: BBox::new(50, 70, 200, 90),
+            region_ids: vec!["ocr-1".into()],
+            region_bboxes: vec![BBox::new(50, 70, 200, 32)],
+            confidence: 0.98,
+            is_promo: false,
+            is_sfx: false,
+        };
+        let smap = SurfaceMap {
+            width: 300,
+            height: 240,
+            regions: vec![SurfaceRegion {
+                group_id: "bubble-001".into(),
+                kind: SurfaceKind::FlatLightBubble,
+                fill_rgb: [250, 250, 250],
+                is_dark: false,
+                is_enclosed: true,
+                safe_for_flat_fill: true,
+                eligible_for_lama: false,
+                interior_bbox: BBox::new(30, 40, 240, 160),
+                interior_mask: Some(vec![255u8; 240 * 160]),
+            }],
+        };
+        let rem = RemovalReport {
+            input_dimensions: [300, 240],
+            output_dimensions: [300, 240],
+            seconds: 0.01,
+            changed_pixels: 500,
+            allowed_mask_pixels: 500,
+            outside_mask_changed_pixels: 0,
+            lama_batches: 0,
+            mode: "rust-deterministic".into(),
+            results: vec![RemovalGroupReport {
+                id: "bubble-001".into(),
+                status: "CLEANED".into(),
+                method: "flat_glyph_fill".into(),
+                reason: None,
+                changed_pixels: 500,
+                bbox: group.bbox,
+            }],
+        };
+        let (_out, report) = engine
+            .typeset_page(&cleaned, &reference, &[group], &smap, &rem)
+            .unwrap();
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(report.results[0].status, "TYPESET");
+        assert!(report.changed_pixels > 50);
+    }
+
+    #[test]
+    fn sanitize_removes_tilde_and_missing_wildwords_glyphs() {
+        let font_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/wildwords/CC Wild Words Roman.ttf");
+        let engine = TypesetEngine::load(TypesetConfig {
+            font_roman: font_path,
+            ..Default::default()
+        })
+        .unwrap();
+        let cleaned = sanitize_text_for_font(
+            &engine.font_roman,
+            "HAH~ ACARA KEMARIN SERU BANGET~ APA~? SERIUS~! {OK} A—B ♥",
+        );
+        assert_eq!(
+            cleaned,
+            "HAH... ACARA KEMARIN SERU BANGET... APA...? SERIUS...! (OK) A-B"
+        );
+        for ch in cleaned.chars().filter(|c| !c.is_whitespace()) {
+            assert_ne!(
+                engine.font_roman.glyph_id(ch),
+                ab_glyph::GlyphId(0),
+                "unexpected missing glyph for {ch:?}"
+            );
+        }
+    }
+}

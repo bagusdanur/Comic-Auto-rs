@@ -1,0 +1,20 @@
+# Build artifacts
+/target/
+**/target/
+/frontend/node_modules/
+/frontend/.svelte-kit/
+/frontend/build/
+
+# Runtime data, models, secrets, and local caches
+/data/
+/models/
+/samples/
+.env
+.env.*
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.api-token
+*.log
+*.onnx
+.DS_Store

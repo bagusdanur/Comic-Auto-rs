@@ -1,0 +1,789 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Ryukomik Comic-Auto Studio (Rust)</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --surface: #121722;
+    --surface2: #192030;
+    --border: #263147;
+    --text: #e6edf7;
+    --muted: #8b9bb4;
+    --accent: #6366f1;
+    --accent-hover: #4f46e5;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --err: #ef4444;
+    --info: #38bdf8;
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+    min-height: 100vh;
+  }
+  header {
+    position: sticky; top: 0; z-index: 30;
+    background: rgba(11, 14, 20, 0.92);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 20px;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+  .brand-badge {
+    background: linear-gradient(135deg, #f97316, #ef4444);
+    color: #fff; font-size: 11px; font-weight: 800; padding: 2px 7px; border-radius: 99px; letter-spacing: .5px;
+  }
+  .telemetry { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 99px;
+    background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill strong { color: var(--text); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 8px rgba(34,197,94,.6); }
+  .dot.warn { background: var(--warn); box-shadow: 0 0 8px rgba(245,158,11,.6); }
+  .dot.err { background: var(--err); }
+
+  nav.tabs {
+    display: flex; gap: 6px; padding: 12px 20px 0; border-bottom: 1px solid var(--border);
+    background: var(--surface);
+  }
+  nav.tabs button {
+    background: transparent; border: none; color: var(--muted);
+    padding: 10px 16px; font-size: 13px; font-weight: 600; cursor: pointer;
+    border-bottom: 2px solid transparent; transition: .15s;
+  }
+  nav.tabs button:hover { color: var(--text); }
+  nav.tabs button.active { color: #fff; border-bottom-color: var(--accent); }
+
+  main { max-width: 1440px; margin: 0 auto; padding: 20px; }
+  .panel { display: none; }
+  .panel.active { display: block; }
+
+  .grid-2 { display: grid; grid-template-columns: 380px 1fr; gap: 20px; align-items: start; }
+  @media (max-width: 980px) { .grid-2 { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 16px;
+  }
+  .card h2 { font-size: 15px; margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; margin-top: 10px; }
+  input, select, textarea {
+    width: 100%; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; font-size: 13px;
+  }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row > * { flex: 1; }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    padding: 8px 14px; border-radius: 7px; border: 1px solid var(--border);
+    background: var(--surface2); color: var(--text); font-size: 13px; font-weight: 600;
+    cursor: pointer; transition: .15s; text-decoration: none;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover { background: var(--accent-hover); }
+  .btn.danger { background: rgba(239,68,68,.15); border-color: rgba(239,68,68,.4); color: #fca5a5; }
+  .btn.sm { padding: 4px 9px; font-size: 12px; }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+
+  .dropzone {
+    border: 2px dashed var(--border); border-radius: var(--radius);
+    padding: 22px 14px; text-align: center; cursor: pointer;
+    transition: .15s; background: rgba(99,102,241,.04); margin-top: 10px;
+  }
+  .dropzone.drag { border-color: var(--accent); background: rgba(99,102,241,.14); }
+  .dropzone p { font-size: 13px; color: var(--muted); }
+  .dropzone strong { color: var(--text); }
+
+  .job-list { display: flex; flex-direction: column; gap: 10px; }
+  .job-item {
+    background: var(--surface2); border: 1px solid var(--border);
+    border-radius: 8px; padding: 12px 14px;
+  }
+  .job-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .job-title { font-weight: 700; font-size: 14px; }
+  .job-meta { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .badge {
+    font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 99px;
+    text-transform: uppercase; letter-spacing: .4px;
+  }
+  .badge.COMPLETED { background: rgba(34,197,94,.16); color: #4ade80; }
+  .badge.PROCESSING { background: rgba(56,189,248,.16); color: #38bdf8; }
+  .badge.QUEUED, .badge.WAITING_RESOURCE { background: rgba(245,158,11,.16); color: #fbbf24; }
+  .badge.REVIEW { background: rgba(168,85,247,.2); color: #d8b4fe; }
+  .badge.FAILED, .badge.CANCELLED { background: rgba(239,68,68,.16); color: #f87171; }
+
+  .progress { height: 6px; background: var(--bg); border-radius: 99px; overflow: hidden; margin: 8px 0; }
+  .progress > div { height: 100%; background: linear-gradient(90deg, var(--accent), var(--info)); transition: width .3s; }
+  .job-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .err-box {
+    margin-top: 8px; padding: 8px 10px; border-radius: 6px;
+    background: rgba(239,68,68,.12); border: 1px solid rgba(239,68,68,.3);
+    color: #fca5a5; font-size: 12px; font-family: monospace; white-space: pre-wrap; max-height: 90px; overflow: auto;
+  }
+
+  /* Live Editor */
+  .editor-grid { display: grid; grid-template-columns: 1fr 370px; gap: 18px; align-items: start; }
+  @media (max-width: 1024px) { .editor-grid { grid-template-columns: 1fr; } }
+  .canvas-wrap {
+    position: relative; background: #07090d; border: 1px solid var(--border);
+    border-radius: var(--radius); overflow: auto; max-height: 80vh; text-align: center;
+  }
+  .canvas-stage { position: relative; display: inline-block; }
+  .canvas-stage img { display: block; max-width: 100%; height: auto; user-select: none; }
+  .bbox-overlay {
+    position: absolute; border: 2px solid rgba(56,189,248,.85);
+    background: rgba(56,189,248,.12); cursor: pointer; transition: .1s;
+  }
+  .bbox-overlay:hover { background: rgba(99,102,241,.28); border-color: #fff; }
+  .bbox-overlay.selected { border: 2px solid #f59e0b; background: rgba(245,158,11,.24); z-index: 4; }
+  .bbox-overlay.NEEDS_REVIEW { border-color: #ef4444; background: rgba(239,68,68,.2); }
+
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; z-index: 90;
+    background: var(--surface2); border: 1px solid var(--accent);
+    color: var(--text); padding: 10px 16px; border-radius: 8px; font-size: 13px;
+    box-shadow: 0 10px 30px rgba(0,0,0,.5); display: none;
+  }
+  .toast.show { display: block; }
+  .muted { color: var(--muted); font-size: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+  th { color: var(--muted); font-size: 12px; font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>⚡ Ryukomik Comic-Auto</span>
+    <span class="brand-badge">RUST SINGLE-BINARY</span>
+  </div>
+  <div class="telemetry">
+    <div class="pill"><span id="dot-worker" class="dot"></span>Worker: <strong id="t-worker">—</strong></div>
+    <div class="pill">RAM Proses: <strong id="t-rss">—</strong></div>
+    <div class="pill">RAM Bebas: <strong id="t-ram">—</strong></div>
+    <div class="pill">CPU Load: <strong id="t-load">—</strong></div>
+    <div class="pill"><span id="dot-ocr" class="dot"></span>OCR ONNX</div>
+    <div class="pill"><span id="dot-lama" class="dot"></span>LaMa ONNX</div>
+    <button class="btn sm" onclick="unloadModels()" title="Bebaskan sesi ONNX dari RAM sekarang">Unload ONNX</button>
+    <button class="btn sm" onclick="promptToken()" title="Set Bearer API Token">🔑 Token</button>
+  </div>
+</header>
+
+<nav class="tabs">
+  <button class="active" data-tab="queue" onclick="switchTab('queue')">Antrean &amp; Upload</button>
+  <button data-tab="editor" onclick="switchTab('editor')">Review &amp; Editor Bubble</button>
+  <button data-tab="library" onclick="switchTab('library')">Library Komik</button>
+  <button data-tab="settings" onclick="switchTab('settings')">Pengaturan &amp; Model</button>
+</nav>
+
+<main>
+  <!-- TAB 1: QUEUE & UPLOAD -->
+  <section id="tab-queue" class="panel active">
+    <div class="grid-2">
+      <div class="card">
+        <h2>Upload Chapter / Halaman Baru</h2>
+        <label>Pilih Komik (Opsional)</label>
+        <div class="row">
+          <select id="up-comic" onchange="onSelectComic()"></select>
+          <button class="btn sm" style="flex:0 0 auto" onclick="quickCreateComic()">+ Komik</button>
+        </div>
+        <label>Judul Komik</label>
+        <input id="up-title" placeholder="Contoh: See You in Court Next Time" />
+        <div class="row">
+          <div>
+            <label>Chapter</label>
+            <input id="up-chapter" value="1" />
+          </div>
+          <div>
+            <label>Provider LLM</label>
+            <select id="up-provider">
+              <option value="9router">9Router (Default)</option>
+              <option value="deepseek">DeepSeek</option>
+              <option value="gemini">Gemini</option>
+              <option value="openai-compatible">OpenAI-Compatible</option>
+            </select>
+          </div>
+        </div>
+        <div class="row">
+          <div>
+            <label>Mode Raw</label>
+            <select id="up-rawmode">
+              <option value="original">Original (Per Halaman)</option>
+              <option value="joined">Joined (Webtoon Lossless)</option>
+            </select>
+          </div>
+          <div>
+            <label>Pipeline</label>
+            <select id="up-mode">
+              <option value="translate">Full OCR + Translate + Typeset</option>
+              <option value="clean_only">Clean Only (Crop + Logo Stamp)</option>
+            </select>
+          </div>
+        </div>
+        <div id="dropzone" class="dropzone" onclick="document.getElementById('up-files').click()">
+          <p><strong>Klik atau tarik file ke sini</strong></p>
+          <p id="up-file-label">PNG, JPEG, WebP, AVIF, atau ZIP chapter</p>
+          <input id="up-files" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.avif,.zip" style="display:none" onchange="onFilesPicked(this.files)" />
+        </div>
+        <button id="btn-upload" class="btn primary" style="width:100%; margin-top:14px" onclick="submitJob()">🚀 Masukkan ke Antrean</button>
+      </div>
+
+      <div class="card">
+        <h2>
+          <span>Daftar Job &amp; Antrean</span>
+          <button class="btn sm" onclick="refreshAll()">↻ Refresh</button>
+        </h2>
+        <div id="jobs-container" class="job-list">
+          <div class="muted">Memuat antrean...</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: REVIEW & LIVE BUBBLE EDITOR -->
+  <section id="tab-editor" class="panel">
+    <div class="card" style="margin-bottom:14px">
+      <div class="row" style="flex-wrap:wrap">
+        <div style="flex:2; min-width:220px">
+          <label style="margin-top:0">Pilih Job untuk Review</label>
+          <select id="ed-job" onchange="loadJobPages(this.value)"></select>
+        </div>
+        <div style="flex:1; min-width:160px">
+          <label style="margin-top:0">Halaman</label>
+          <select id="ed-page" onchange="loadPageEditor(this.value)"></select>
+        </div>
+        <div style="flex:0 0 auto; align-self:end; display:flex; gap:6px">
+          <button class="btn sm" id="btn-view-mode" onclick="toggleViewMode()">Mode: Edit (Full)</button>
+          <a class="btn sm primary" id="ed-download-page" href="#" target="_blank">⬇ WebP Halaman</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="editor-grid">
+      <div class="canvas-wrap">
+        <div id="canvas-stage" class="canvas-stage">
+          <img id="ed-img" alt="Pilih job &amp; halaman untuk preview" onload="renderOverlays()" />
+          <div id="ed-overlays"></div>
+        </div>
+      </div>
+
+      <div style="display:flex; flex-direction:column; gap:14px">
+        <div class="card">
+          <h2>Editor Bubble Terpilih</h2>
+          <div id="ed-region-empty" class="muted">Klik salah satu kotak biru di gambar untuk mengedit terjemahan, ukuran font, atau posisi bubble secara langsung.</div>
+          <div id="ed-region-form" style="display:none">
+            <label>Teks Sumber (OCR)</label>
+            <textarea id="reg-src" rows="2" readonly style="opacity:.7"></textarea>
+            <label>Terjemahan Indonesia</label>
+            <textarea id="reg-tl" rows="3"></textarea>
+            <div class="row">
+              <div><label>X</label><input id="reg-x" type="number" /></div>
+              <div><label>Y</label><input id="reg-y" type="number" /></div>
+              <div><label>W</label><input id="reg-w" type="number" /></div>
+              <div><label>H</label><input id="reg-h" type="number" /></div>
+            </div>
+            <div class="row">
+              <div><label>Font Size</label><input id="reg-fs" type="number" min="8" max="96" value="20" /></div>
+              <div><label>Line Spacing</label><input id="reg-ls" type="number" step="0.01" min="0" max="1" value="0.05" /></div>
+              <div>
+                <label>Align</label>
+                <select id="reg-align">
+                  <option value="center">Center</option>
+                  <option value="left">Left</option>
+                  <option value="right">Right</option>
+                </select>
+              </div>
+            </div>
+            <button class="btn primary" style="width:100%; margin-top:12px" onclick="saveAndRenderRegion()">✨ Simpan &amp; Render Ulang</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Crop Halaman (Top / Bottom)</h2>
+          <div class="row">
+            <div><label style="margin-top:0">Crop Top (px)</label><input id="crop-top" type="number" min="0" value="0" /></div>
+            <div><label style="margin-top:0">Crop Bottom (px)</label><input id="crop-bot" type="number" min="0" value="0" /></div>
+          </div>
+          <div class="row" style="margin-top:10px">
+            <button class="btn sm" onclick="saveCrop(false)">Simpan Halaman Ini</button>
+            <button class="btn sm primary" onclick="saveCrop(true)">Terapkan Semua Halaman</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: LIBRARY -->
+  <section id="tab-library" class="panel">
+    <div class="card">
+      <h2>
+        <span>Library Komik</span>
+        <button class="btn sm primary" onclick="quickCreateComic()">+ Tambah Komik</button>
+      </h2>
+      <table>
+        <thead><tr><th>Judul</th><th>Slug</th><th>Kategori</th><th>Chapter</th><th>Total Job</th><th>Aksi</th></tr></thead>
+        <tbody id="library-body"><tr><td colspan="6" class="muted">Memuat...</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 4: SETTINGS -->
+  <section id="tab-settings" class="panel">
+    <div class="grid-2">
+      <div class="card">
+        <h2>Pengaturan Runtime &amp; Model</h2>
+        <label>9Router Primary Model</label>
+        <input id="set-model" placeholder="ag/gemini-3.5-flash-low" />
+        <label>9Router Fallback Models (pisah koma)</label>
+        <input id="set-fallbacks" placeholder="ag/claude-sonnet-4-6,cbai/deepseek-v4.1-flash" />
+        <div class="row">
+          <div><label>Min Free RAM (MB)</label><input id="set-ram" type="number" value="768" /></div>
+          <div><label>Poll Interval (detik)</label><input id="set-poll" type="number" value="3" /></div>
+        </div>
+        <div class="row" style="margin-top:14px">
+          <button class="btn primary" onclick="saveSettings()">💾 Simpan Pengaturan</button>
+          <button class="btn" onclick="testModel()">🧪 Tes Model 9Router</button>
+        </div>
+        <div id="test-model-out" class="muted" style="margin-top:10px"></div>
+      </div>
+      <div class="card">
+        <h2>Status Arsitektur Rust Single-Binary</h2>
+        <p class="muted" style="margin-bottom:10px">
+          Semua komponen (API REST port 3210, Web App ini, Worker Antrean, ONNX PP-OCR, LaMa ONNX Inpainter, Typeset v5, Branding &amp; WebP ZIP) berjalan dalam <strong>1 proses Rust tunggal</strong> tanpa sidecar Python maupun Node.js.
+        </p>
+        <pre id="sys-json" style="background:var(--bg); padding:12px; border-radius:8px; font-size:12px; overflow:auto; max-height:320px; border:1px solid var(--border);"></pre>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const state = {
+  token: localStorage.getItem('ryu_api_token') || '',
+  files: [],
+  comics: [],
+  jobs: [],
+  pages: [],
+  regions: [],
+  currentImage: null,
+  selectedRegion: null,
+  webtoonCropMode: false,
+};
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => el.classList.remove('show'), 3600);
+}
+
+function promptToken() {
+  const t = prompt('Masukkan Bearer API Token (kosongkan jika server tanpa token):', state.token);
+  if (t !== null) {
+    state.token = t.trim();
+    localStorage.setItem('ryu_api_token', state.token);
+    refreshAll();
+  }
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
+  const res = await fetch('/api' + path, { ...opts, headers });
+  const text = await res.text();
+  let data = {};
+  try { data = JSON.parse(text); } catch { data = { raw: text }; }
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+function switchTab(name) {
+  document.querySelectorAll('nav.tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  document.querySelectorAll('section.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
+  if (name === 'library') loadComics();
+  if (name === 'settings') loadSettings();
+  if (name === 'editor' && state.jobs.length && !document.getElementById('ed-job').value) {
+    const first = state.jobs.find(j => j.status === 'COMPLETED' || j.status === 'REVIEW');
+    if (first) openEditor(first.id);
+  }
+}
+
+// Dropzone
+const dz = document.getElementById('dropzone');
+['dragenter','dragover'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.add('drag'); }));
+['dragleave','drop'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.remove('drag'); }));
+dz.addEventListener('drop', e => onFilesPicked(e.dataTransfer.files));
+
+function onFilesPicked(fileList) {
+  state.files = Array.from(fileList || []);
+  document.getElementById('up-file-label').textContent = state.files.length
+    ? `${state.files.length} file dipilih: ${state.files.slice(0,3).map(f=>f.name).join(', ')}`
+    : 'PNG, JPEG, WebP, AVIF, atau ZIP chapter';
+}
+
+async function loadStatus() {
+  try {
+    const s = await api('/system/status');
+    document.getElementById('t-worker').textContent = s.worker.status === 'processing'
+      ? `Processing (${s.worker.job?.stage || '...'})` : 'Idle';
+    document.getElementById('dot-worker').className = 'dot ' + (s.worker.status === 'processing' ? 'warn' : 'ok');
+    document.getElementById('t-rss').textContent = (s.memory.processRssMb ?? 0).toFixed(1) + ' MB';
+    document.getElementById('t-ram').textContent = (s.memory.available / 1073741824).toFixed(2) + ' GB';
+    document.getElementById('t-load').textContent = (s.cpu.loadAverage?.[0] ?? 0).toFixed(2);
+    document.getElementById('dot-ocr').className = 'dot ' + (s.models?.ocrReady ? 'ok' : 'err');
+    document.getElementById('dot-lama').className = 'dot ' + (s.models?.lamaReady ? 'ok' : 'warn');
+    document.getElementById('sys-json').textContent = JSON.stringify(s, null, 2);
+  } catch (e) {
+    document.getElementById('t-worker').textContent = e.message;
+  }
+}
+
+async function unloadModels() {
+  try {
+    const r = await api('/models/unload', { method: 'POST' });
+    toast(`Sesi ONNX dibebaskan (RSS: ${r.process_rss_mb} MB)`);
+    loadStatus();
+  } catch (e) { toast('Gagal unload: ' + e.message); }
+}
+
+async function loadComics() {
+  try {
+    state.comics = await api('/comics');
+    const sel = document.getElementById('up-comic');
+    sel.innerHTML = '<option value="">-- Tanpa folder komik --</option>' +
+      state.comics.map(c => `<option value="${c.id}" data-title="${esc(c.title)}">${esc(c.title)}</option>`).join('');
+    const tb = document.getElementById('library-body');
+    tb.innerHTML = state.comics.length ? state.comics.map(c => `
+      <tr>
+        <td><strong>${esc(c.title)}</strong></td>
+        <td class="muted">${esc(c.slug)}</td>
+        <td>${esc(c.category || 'manhwa')}</td>
+        <td>${c.chapter_count}</td>
+        <td>${c.job_count}</td>
+        <td>
+          <button class="btn sm" onclick="renameComic('${c.id}','${esc(c.title)}')">Rename</button>
+          <button class="btn sm danger" onclick="deleteComic('${c.id}','${esc(c.title)}')">Hapus</button>
+        </td>
+      </tr>`).join('') : '<tr><td colspan="6" class="muted">Belum ada komik di library.</td></tr>';
+  } catch (e) { /* ignore if unauthorized */ }
+}
+
+function onSelectComic() {
+  const sel = document.getElementById('up-comic');
+  const opt = sel.options[sel.selectedIndex];
+  if (opt && opt.dataset.title) document.getElementById('up-title').value = opt.dataset.title;
+}
+
+async function quickCreateComic() {
+  const title = prompt('Judul komik baru:');
+  if (!title || !title.trim()) return;
+  try {
+    await api('/comics', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ title: title.trim() }) });
+    toast('Komik berhasil dibuat');
+    await loadComics();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function renameComic(id, oldTitle) {
+  const title = prompt('Nama baru komik:', oldTitle);
+  if (!title || !title.trim()) return;
+  try {
+    await api('/comics/' + id, { method: 'PATCH', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ title: title.trim() }) });
+    toast('Nama komik diperbarui');
+    loadComics();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function deleteComic(id, title) {
+  if (!confirm(`Hapus permanen komik "${title}" beserta seluruh job & file?`)) return;
+  try {
+    await api('/comics/' + id, { method: 'DELETE' });
+    toast('Komik dihapus');
+    loadComics();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function submitJob() {
+  if (!state.files.length) return toast('Pilih minimal 1 gambar atau ZIP terlebih dahulu');
+  const fd = new FormData();
+  state.files.forEach(f => fd.append('files', f, f.name));
+  fd.append('title', document.getElementById('up-title').value || 'Tanpa Judul');
+  fd.append('chapter', document.getElementById('up-chapter').value || '1');
+  fd.append('provider', document.getElementById('up-provider').value);
+  fd.append('rawMode', document.getElementById('up-rawmode').value);
+  if (document.getElementById('up-mode').value === 'clean_only') fd.append('cleanOnly', '1');
+  const cid = document.getElementById('up-comic').value;
+  if (cid) fd.append('comicId', cid);
+
+  const btn = document.getElementById('btn-upload');
+  btn.disabled = true; btn.textContent = 'Mengunggah...';
+  try {
+    const job = await api('/jobs', { method: 'POST', body: fd });
+    toast(`Job ${job.id.slice(0,8)} masuk antrean!`);
+    state.files = [];
+    document.getElementById('up-files').value = '';
+    onFilesPicked([]);
+    refreshAll();
+  } catch (e) {
+    toast('Upload gagal: ' + e.message);
+  } finally {
+    btn.disabled = false; btn.textContent = '🚀 Masukkan ke Antrean';
+  }
+}
+
+async function loadJobs() {
+  try {
+    state.jobs = await api('/jobs?limit=30');
+    const el = document.getElementById('jobs-container');
+    const edSel = document.getElementById('ed-job');
+    const prevEd = edSel.value;
+    edSel.innerHTML = '<option value="">-- Pilih Job --</option>' +
+      state.jobs.filter(j => j.status === 'COMPLETED' || j.status === 'REVIEW')
+        .map(j => `<option value="${j.id}">${esc(j.options?.comic_title || 'Tanpa Judul')} Ch.${esc(j.options?.chapter || '1')} (${j.id.slice(0,8)})</option>`).join('');
+    if (prevEd) edSel.value = prevEd;
+
+    if (!state.jobs.length) {
+      el.innerHTML = '<div class="muted">Antrean kosong. Unggah chapter baru di panel kiri.</div>';
+      return;
+    }
+    el.innerHTML = state.jobs.map(j => {
+      const pct = Math.round((j.progress || 0) * 100);
+      const waiting = j.status === 'QUEUED' || j.status === 'WAITING_RESOURCE';
+      const done = j.status === 'COMPLETED' || j.status === 'REVIEW';
+      const tok = state.token ? `?token=${encodeURIComponent(state.token)}` : '';
+      return `
+        <div class="job-item">
+          <div class="job-top">
+            <div>
+              <div class="job-title">${esc(j.options?.comic_title || 'Tanpa Judul')} — Ch. ${esc(j.options?.chapter || '1')}</div>
+              <div class="job-meta">${j.id.slice(0,8)} • ${esc(j.options?.original_filename || '')} • stage: <strong>${esc(j.stage)}</strong> (${pct}%) • provider: ${esc(j.options?.provider || '9router')}</div>
+            </div>
+            <span class="badge ${j.status}">${j.status}</span>
+          </div>
+          <div class="progress"><div style="width:${pct}%"></div></div>
+          ${j.error ? `<div class="err-box">${esc(j.error)}</div>` : ''}
+          <div class="job-actions">
+            ${done ? `<button class="btn sm primary" onclick="openEditor('${j.id}')">✏️ Review &amp; Edit</button>` : ''}
+            ${done ? `<a class="btn sm" href="/api/jobs/${j.id}/download${tok}">⬇ Download ZIP</a>` : ''}
+            ${waiting ? `<button class="btn sm" onclick="moveJob('${j.id}','top')">⬆ Top</button><button class="btn sm" onclick="moveJob('${j.id}','up')">↑</button><button class="btn sm" onclick="moveJob('${j.id}','down')">↓</button>` : ''}
+            ${(waiting || j.status === 'PROCESSING') ? `<button class="btn sm danger" onclick="cancelJob('${j.id}')">⏹ Cancel</button>` : ''}
+            ${j.status !== 'PROCESSING' ? `<button class="btn sm danger" onclick="deleteJob('${j.id}')">🗑 Hapus</button>` : ''}
+          </div>
+        </div>`;
+    }).join('');
+  } catch (e) {
+    document.getElementById('jobs-container').innerHTML = `<div class="err-box">${esc(e.message)}</div>`;
+  }
+}
+
+async function moveJob(id, move) {
+  try { await api(`/jobs/${id}/queue`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ move }) }); loadJobs(); }
+  catch (e) { toast(e.message); }
+}
+async function cancelJob(id) {
+  try { await api(`/jobs/${id}/cancel`, { method: 'POST' }); toast('Job dibatalkan'); loadJobs(); }
+  catch (e) { toast(e.message); }
+}
+async function deleteJob(id) {
+  if (!confirm('Hapus job beserta seluruh file output-nya?')) return;
+  try { await api(`/jobs/${id}`, { method: 'DELETE' }); toast('Job dihapus'); loadJobs(); }
+  catch (e) { toast(e.message); }
+}
+
+// Live Bubble Editor
+async function openEditor(jobId) {
+  switchTab('editor');
+  document.getElementById('ed-job').value = jobId;
+  await loadJobPages(jobId);
+}
+
+async function loadJobPages(jobId) {
+  if (!jobId) return;
+  state.pages = await api(`/jobs/${jobId}/images`);
+  const sel = document.getElementById('ed-page');
+  sel.innerHTML = state.pages.map((p, i) => `<option value="${p.id}">Hal ${i+1}: ${esc(p.filename)} (${p.region_count} bubble)</option>`).join('');
+  if (state.pages.length) await loadPageEditor(state.pages[0].id);
+}
+
+async function loadPageEditor(imageId) {
+  if (!imageId) return;
+  state.currentImage = state.pages.find(p => p.id === imageId) || null;
+  state.selectedRegion = null;
+  document.getElementById('ed-region-form').style.display = 'none';
+  document.getElementById('ed-region-empty').style.display = 'block';
+  if (state.currentImage) {
+    document.getElementById('crop-top').value = state.currentImage.crop_top || 0;
+    document.getElementById('crop-bot').value = state.currentImage.crop_bottom || 0;
+  }
+  state.regions = await api(`/images/${imageId}/regions`);
+  refreshPreviewImg();
+}
+
+function toggleViewMode() {
+  state.webtoonCropMode = !state.webtoonCropMode;
+  document.getElementById('btn-view-mode').textContent = state.webtoonCropMode ? 'Mode: Webtoon (Crop)' : 'Mode: Edit (Full)';
+  refreshPreviewImg();
+}
+
+function refreshPreviewImg() {
+  if (!state.currentImage) return;
+  const tok = state.token ? `&token=${encodeURIComponent(state.token)}` : '';
+  const cropParam = state.webtoonCropMode ? '&crop=1' : '';
+  document.getElementById('ed-img').src = `/api/images/${state.currentImage.id}/preview?w=900${cropParam}&t=${Date.now()}${tok}`;
+  document.getElementById('ed-download-page').href = `/api/images/${state.currentImage.id}/download?t=${Date.now()}${tok}`;
+}
+
+function renderOverlays() {
+  const container = document.getElementById('ed-overlays');
+  container.innerHTML = '';
+  if (!state.currentImage || state.webtoonCropMode) return;
+  const img = document.getElementById('ed-img');
+  const natW = state.currentImage.width || img.naturalWidth || 1;
+  const natH = state.currentImage.height || img.naturalHeight || 1;
+  const scaleX = img.clientWidth / natW;
+  const scaleY = img.clientHeight / natH;
+
+  state.regions.forEach(r => {
+    const div = document.createElement('div');
+    div.className = 'bbox-overlay ' + r.status + (state.selectedRegion?.id === r.id ? ' selected' : '');
+    div.style.left = (r.bbox.x * scaleX) + 'px';
+    div.style.top = (r.bbox.y * scaleY) + 'px';
+    div.style.width = (r.bbox.width * scaleX) + 'px';
+    div.style.height = (r.bbox.height * scaleY) + 'px';
+    div.title = r.translation || r.source_text || '';
+    div.onclick = () => selectRegion(r);
+    container.appendChild(div);
+  });
+}
+
+function selectRegion(r) {
+  state.selectedRegion = r;
+  document.getElementById('ed-region-empty').style.display = 'none';
+  document.getElementById('ed-region-form').style.display = 'block';
+  document.getElementById('reg-src').value = r.source_text || '';
+  document.getElementById('reg-tl').value = r.translation || '';
+  document.getElementById('reg-x').value = r.bbox.x;
+  document.getElementById('reg-y').value = r.bbox.y;
+  document.getElementById('reg-w').value = r.bbox.width;
+  document.getElementById('reg-h').value = r.bbox.height;
+  document.getElementById('reg-fs').value = r.metadata?.editor_font_size || r.metadata?.font_size || 20;
+  document.getElementById('reg-ls').value = r.metadata?.editor_line_spacing ?? 0.05;
+  document.getElementById('reg-align').value = r.metadata?.editor_alignment || 'center';
+  renderOverlays();
+}
+
+async function saveAndRenderRegion() {
+  if (!state.selectedRegion || !state.currentImage) return;
+  try {
+    const updated = await api(`/regions/${state.selectedRegion.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        translation: document.getElementById('reg-tl').value,
+        x: Number(document.getElementById('reg-x').value),
+        y: Number(document.getElementById('reg-y').value),
+        width: Number(document.getElementById('reg-w').value),
+        height: Number(document.getElementById('reg-h').value),
+        fontSize: Number(document.getElementById('reg-fs').value),
+        lineSpacing: Number(document.getElementById('reg-ls').value),
+        alignment: document.getElementById('reg-align').value,
+      }),
+    });
+    await api(`/images/${state.currentImage.id}/render`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ regionId: state.selectedRegion.id }),
+    });
+    Object.assign(state.selectedRegion, updated, { status: 'TYPESET' });
+    refreshPreviewImg();
+    toast('Bubble berhasil di-render ulang!');
+  } catch (e) { toast('Render gagal: ' + e.message); }
+}
+
+async function saveCrop(applyToAll) {
+  if (!state.currentImage) return;
+  try {
+    const r = await api(`/images/${state.currentImage.id}/crop`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        cropTop: Number(document.getElementById('crop-top').value || 0),
+        cropBottom: Number(document.getElementById('crop-bot').value || 0),
+        applyToAll,
+      }),
+    });
+    toast(`Crop disimpan (${r.appliedTo} halaman, archive rebuilt: ${r.archiveRebuilt})`);
+    refreshPreviewImg();
+  } catch (e) { toast('Crop gagal: ' + e.message); }
+}
+
+// Settings
+async function loadSettings() {
+  try {
+    const rows = await api('/settings');
+    const map = Object.fromEntries(rows.map(r => [r.key, r.value]));
+    document.getElementById('set-model').value = map.ninerouter_model || '';
+    document.getElementById('set-fallbacks').value = map.ninerouter_fallback_models || '';
+    document.getElementById('set-ram').value = map.minimum_free_ram_mb || '768';
+    document.getElementById('set-poll').value = map.poll_interval_seconds || '3';
+  } catch (e) { toast(e.message); }
+}
+
+async function saveSettings() {
+  const payload = {
+    minimum_free_ram_mb: Number(document.getElementById('set-ram').value),
+    poll_interval_seconds: Number(document.getElementById('set-poll').value),
+  };
+  const m = document.getElementById('set-model').value.trim();
+  const fb = document.getElementById('set-fallbacks').value.trim();
+  if (m) payload.ninerouter_model = m;
+  if (fb) payload.ninerouter_fallback_models = fb;
+  try {
+    await api('/settings', { method: 'PATCH', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+    toast('Pengaturan tersimpan!');
+  } catch (e) { toast('Gagal simpan: ' + e.message); }
+}
+
+async function testModel() {
+  const model = document.getElementById('set-model').value.trim();
+  const out = document.getElementById('test-model-out');
+  out.textContent = 'Menguji koneksi 9Router...';
+  try {
+    const r = await api('/settings/test-translator', {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ model })
+    });
+    out.textContent = `✅ Model ${r.model} merespons JSON valid!`;
+  } catch (e) { out.textContent = `❌ Gagal: ${e.message}`; }
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function refreshAll() {
+  await Promise.all([loadStatus(), loadJobs(), loadComics()]);
+}
+
+refreshAll();
+setInterval(() => { loadStatus(); loadJobs(); }, 4000);
+window.addEventListener('resize', renderOverlays);
+</script>
+</body>
+</html>
