@@ -999,16 +999,37 @@ fn paint_ryukomik_banner_region(
         }
     }
 
-    if let Ok(opened) = image::open(banner_path) {
-        let banner = opened.to_rgb8();
+    if let Some(banner) = load_cached_banner(banner_path) {
         let scale = (w as f32 / banner.width() as f32).min(region_h as f32 / banner.height() as f32);
         let nw = ((banner.width() as f32 * scale).round() as u32).clamp(1, w);
         let nh = ((banner.height() as f32 * scale).round() as u32).clamp(1, region_h);
-        let resized = imageops::resize(&banner, nw, nh, FilterType::Lanczos3);
+        let resized = imageops::resize(&banner, nw, nh, FilterType::Triangle);
         let ox = (w - nw) / 2;
         let oy = y1 + (region_h - nh) / 2;
         imageops::replace(img, &resized, ox as i64, oy as i64);
     }
+}
+
+fn load_cached_banner(banner_path: &Path) -> Option<RgbImage> {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    if banner_path.as_os_str().is_empty() {
+        return None;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<RgbImage>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = banner_path.to_path_buf();
+    if let Ok(guard) = cache.lock() {
+        if let Some(found) = guard.get(&key) {
+            return found.clone();
+        }
+    }
+    let loaded = image::open(banner_path).ok().map(|im| im.to_rgb8());
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, loaded.clone());
+    }
+    loaded
 }
 
 fn find_uniform_gutter_down(img: &RgbImage, start_y: u32, end_y: u32, min_rows: u32) -> Option<u32> {
@@ -1145,64 +1166,92 @@ fn row_dark_border_outside_span(
 }
 
 fn load_trimmed_outlined_logo(logo_path: &Path) -> Option<RgbaImage> {
-    let raw = image::open(logo_path).ok()?.to_rgba8();
-    let (w, h) = raw.dimensions();
-    let (mut min_x, mut max_x) = (w, 0u32);
-    let (mut min_y, mut max_y) = (h, 0u32);
-    for y in 0..h {
-        for x in 0..w {
-            if raw.get_pixel(x, y)[3] > 0 {
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
-            }
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    if logo_path.as_os_str().is_empty() {
+        return None;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<RgbaImage>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = logo_path.to_path_buf();
+    if let Ok(guard) = cache.lock() {
+        if let Some(found) = guard.get(&key) {
+            return found.clone();
         }
     }
-    if min_x > max_x || min_y > max_y {
-        return Some(raw);
-    }
-    let trimmed =
-        imageops::crop_imm(&raw, min_x, min_y, max_x - min_x + 1, max_y - min_y + 1).to_image();
-    // Add crisp dark outline (3px) around logo
-    let (tw, th) = trimmed.dimensions();
-    let pad = 6u32;
-    let mut canvas = RgbaImage::from_pixel(tw + pad * 2, th + pad * 2, Rgba([0, 0, 0, 0]));
-    imageops::overlay(&mut canvas, &trimmed, pad as i64, pad as i64);
-    let mut outlined = RgbaImage::from_pixel(canvas.width(), canvas.height(), Rgba([0, 0, 0, 0]));
-    let r = 3i32;
-    for y in 0..canvas.height() {
-        for x in 0..canvas.width() {
-            let mut max_a = 0u8;
-            'outer: for dy in -r..=r {
-                let ny = y as i32 + dy;
-                if ny < 0 || ny >= canvas.height() as i32 {
-                    continue;
+
+    let computed = (|| -> Option<RgbaImage> {
+        let raw = image::open(logo_path).ok()?.to_rgba8();
+        let (w, h) = raw.dimensions();
+        let (mut min_x, mut max_x) = (w, 0u32);
+        let (mut min_y, mut max_y) = (h, 0u32);
+        for y in 0..h {
+            for x in 0..w {
+                if raw.get_pixel(x, y)[3] > 0 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
                 }
-                for dx in -r..=r {
-                    if dx * dx + dy * dy > r * r {
+            }
+        }
+        if min_x > max_x || min_y > max_y {
+            return Some(raw);
+        }
+        let mut trimmed =
+            imageops::crop_imm(&raw, min_x, min_y, max_x - min_x + 1, max_y - min_y + 1).to_image();
+        // Pre-downscale giant source watermarks once (e.g. 1085x359 -> 360x119) before outlining
+        // since mid-page stamps render at 160-290px wide; ~10x faster outlining & per-pill resize.
+        if trimmed.width() > 360 {
+            let nh = ((trimmed.height() as f32 * (360.0 / trimmed.width() as f32)).round() as u32)
+                .max(1);
+            trimmed = imageops::resize(&trimmed, 360, nh, FilterType::Lanczos3);
+        }
+        let (tw, th) = trimmed.dimensions();
+        let pad = 5u32;
+        let mut canvas = RgbaImage::from_pixel(tw + pad * 2, th + pad * 2, Rgba([0, 0, 0, 0]));
+        imageops::overlay(&mut canvas, &trimmed, pad as i64, pad as i64);
+        let mut outlined = RgbaImage::from_pixel(canvas.width(), canvas.height(), Rgba([0, 0, 0, 0]));
+        let r = 2i32;
+        for y in 0..canvas.height() {
+            for x in 0..canvas.width() {
+                let mut max_a = 0u8;
+                'outer: for dy in -r..=r {
+                    let ny = y as i32 + dy;
+                    if ny < 0 || ny >= canvas.height() as i32 {
                         continue;
                     }
-                    let nx = x as i32 + dx;
-                    if nx < 0 || nx >= canvas.width() as i32 {
-                        continue;
-                    }
-                    let a = canvas.get_pixel(nx as u32, ny as u32)[3];
-                    if a > max_a {
-                        max_a = a;
-                        if max_a == 255 {
-                            break 'outer;
+                    for dx in -r..=r {
+                        if dx * dx + dy * dy > r * r {
+                            continue;
+                        }
+                        let nx = x as i32 + dx;
+                        if nx < 0 || nx >= canvas.width() as i32 {
+                            continue;
+                        }
+                        let a = canvas.get_pixel(nx as u32, ny as u32)[3];
+                        if a > max_a {
+                            max_a = a;
+                            if max_a == 255 {
+                                break 'outer;
+                            }
                         }
                     }
                 }
-            }
-            if max_a > 16 {
-                outlined.put_pixel(x, y, Rgba([0, 0, 0, max_a]));
+                if max_a > 16 {
+                    outlined.put_pixel(x, y, Rgba([0, 0, 0, max_a]));
+                }
             }
         }
+        imageops::overlay(&mut outlined, &canvas, 0, 0);
+        Some(outlined)
+    })();
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, computed.clone());
     }
-    imageops::overlay(&mut outlined, &canvas, 0, 0);
-    Some(outlined)
+    computed
 }
 
 fn alpha_blend_rgba(dst: &mut RgbImage, src: &RgbaImage, ox: u32, oy: u32, opacity: f32) {

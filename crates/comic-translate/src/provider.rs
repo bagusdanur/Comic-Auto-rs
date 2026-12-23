@@ -219,7 +219,11 @@ impl TranslationClient {
         let translatable: Vec<(usize, String, String)> = groups
             .iter()
             .enumerate()
-            .filter(|(_, g)| !g.is_promo && !g.text.trim().is_empty())
+            .filter(|(_, g)| {
+                !g.is_promo
+                    && !g.text.trim().is_empty()
+                    && !should_skip_tiny_sfx(&g.text, g.is_sfx)
+            })
             .map(|(idx, g)| (idx, g.id.clone(), g.text.clone()))
             .collect();
 
@@ -626,6 +630,62 @@ fn parse_memory_update_json(raw: &str) -> Result<ChapterMemoryUpdate> {
     Ok(parsed)
 }
 
+/// Decide whether a short OCR fragment is pure tiny SFX / UI micro-label that should be skipped
+/// BEFORE calling the LLM (saving tokens & latency while keeping original artwork intact).
+/// Always preserves real short dialogue words (NO, YES, WHY, HUH, OH, AH, OK, HEY, ME, GO, etc.)
+/// and anything containing `?`.
+pub fn should_skip_tiny_sfx(text: &str, is_sfx: bool) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.contains('?') {
+        return false;
+    }
+    let alnum: String = trimmed.chars().filter(|c| c.is_alphanumeric()).collect();
+    if alnum.is_empty() {
+        return true;
+    }
+    // Pure digits/symbols (e.g. "7 7", "1", "2026")
+    if alnum.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    // Single stray character (except rare CJK kanji dialogue handled below; single ASCII letter/kana is noise)
+    let char_len = alnum.chars().count();
+    if char_len <= 1 {
+        return true;
+    }
+    // Short pure Japanese Kana SFX (<= 5 chars, no Kanji/Latin, e.g. ドキ, ザッ, ゴゴゴ, ドン)
+    let is_kana = |c: char| matches!(c as u32, 0x3040..=0x30FF | 0x30FC);
+    if char_len <= 5 && alnum.chars().all(is_kana) {
+        return true;
+    }
+    // Common short English/onomatopoeia SFX & UI micro-labels (single token)
+    let lc = alnum.to_ascii_lowercase();
+    if matches!(
+        lc.as_str(),
+        "rec" | "sfx" | "huff" | "gasp" | "sigh" | "thump" | "thud" | "tap" | "clack" | "click"
+            | "bam" | "bang" | "boom" | "crack" | "whoosh" | "swoosh" | "swish" | "rustle"
+            | "creak" | "drip" | "splash" | "slam" | "snap" | "pop" | "ding" | "ring" | "buzz"
+            | "zzz" | "shh" | "shhh" | "tch" | "tsk" | "grr" | "brr" | "hmph" | "hmp" | "fwoosh"
+            | "pant" | "gulp" | "sob" | "sniff" | "cough" | "phew"
+    ) {
+        return true;
+    }
+    // For tiny <=3 char fragments flagged `is_sfx`, skip unless it is a recognized short dialogue word
+    if is_sfx && char_len <= 3 && alnum.is_ascii() {
+        let keep_dialogue = matches!(
+            lc.as_str(),
+            "no" | "yes" | "ok" | "oh" | "ah" | "eh" | "uh" | "um" | "hi" | "hey" | "bye" | "why"
+                | "who" | "how" | "now" | "me" | "you" | "he" | "she" | "we" | "us" | "it" | "my"
+                | "go" | "run" | "die" | "end" | "mom" | "dad" | "sis" | "bro" | "sir" | "huh"
+                | "wow" | "yay" | "ugh" | "ow" | "oof" | "all" | "not" | "too" | "bad" | "mad"
+        );
+        return !keep_dialogue;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,5 +699,18 @@ mod tests {
         let flat = "{\"bubble-002\":\"Jangan bergerak!\"}";
         let m2 = parse_translation_json(flat).unwrap();
         assert_eq!(m2.get("bubble-002").unwrap(), "Jangan bergerak!");
+    }
+
+    #[test]
+    fn skips_tiny_sfx_and_keeps_short_real_dialogue() {
+        assert!(should_skip_tiny_sfx("REC", true));
+        assert!(should_skip_tiny_sfx("Huff", false));
+        assert!(should_skip_tiny_sfx("OFe", true));
+        assert!(should_skip_tiny_sfx("ドキッ", false));
+        assert!(should_skip_tiny_sfx("7 7", true));
+        assert!(!should_skip_tiny_sfx("NO!", true));
+        assert!(!should_skip_tiny_sfx("WHY?", true));
+        assert!(!should_skip_tiny_sfx("Huff??", false));
+        assert!(!should_skip_tiny_sfx("WAIT!", false));
     }
 }
