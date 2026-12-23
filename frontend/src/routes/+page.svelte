@@ -312,6 +312,7 @@
 			/>
 		{:else if activeTab === 'downloader'}
 			<DownloaderView
+				{comics}
 				onEnqueued={refreshAll}
 				onGoToQueue={() => (activeTab = 'queue')}
 				onNotify={notify}

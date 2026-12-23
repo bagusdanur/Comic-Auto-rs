@@ -14,9 +14,10 @@
 		ChevronRight,
 		Sparkles,
 		CheckSquare,
-		Square
+		Square,
+		BookMarked
 	} from 'lucide-svelte';
-	import { apiFetch, formatBytes } from '$lib/api';
+	import { apiFetch, formatBytes, type Comic } from '$lib/api';
 	import { onMount } from 'svelte';
 
 	interface SearchItem {
@@ -36,6 +37,7 @@
 
 	interface DownloadTask {
 		id: string;
+		comic_id?: string;
 		title: string;
 		slug: string;
 		chapter: string;
@@ -72,16 +74,35 @@
 	}
 
 	let {
+		comics = [],
 		onEnqueued,
 		onGoToQueue,
 		onNotify
 	}: {
+		comics?: Comic[];
 		onEnqueued: () => Promise<void>;
 		onGoToQueue: () => void;
 		onNotify: (msg: string, kind?: 'ok' | 'err') => void;
 	} = $props();
 
 	let subTab = $state<'remote' | 'local'>('remote');
+	let targetBookId = $state('');
+
+	function normKey(s: string): string {
+		return s.toLowerCase().replace(/[^a-z0-9]/g, '');
+	}
+
+	function findMatchingBook(titleOrSlug: string): Comic | null {
+		const k = normKey(titleOrSlug);
+		if (!k) return null;
+		return (
+			comics.find((c) => normKey(c.slug) === k || normKey(c.title) === k) ?? null
+		);
+	}
+
+	let selectedTargetBook = $derived(
+		targetBookId ? comics.find((c) => c.id === targetBookId) ?? null : null
+	);
 
 	// Remote RAW API state
 	let configured = $state(true);
@@ -239,6 +260,10 @@
 
 	async function selectComic(item: SearchItem) {
 		selectedComic = item;
+		const matched = findMatchingBook(item.title);
+		if (matched && !targetBookId) {
+			targetBookId = matched.id;
+		}
 		loadingChapters = true;
 		chapters = [];
 		selectedChapterIds = [];
@@ -274,11 +299,13 @@
 	async function downloadChapter(ch: ChapterItem) {
 		if (!selectedComic) return;
 		const chNum = extractChapterNumber(ch);
+		const effectiveBook = selectedTargetBook ?? findMatchingBook(selectedComic.title);
 		try {
 			await apiFetch<DownloadTask>('/downloader/download', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
+					comic_id: effectiveBook?.id,
 					source: selectedComic.source || selectedSource,
 					manga_id: selectedComic.id,
 					chapter_id: ch.id,
@@ -288,10 +315,11 @@
 					auto_translate: autoTranslate
 				})
 			});
+			const destName = effectiveBook ? effectiveBook.title : selectedComic.title;
 			onNotify(
 				autoTranslate
-					? `Mengunduh "${selectedComic.title}" Ch. ${chNum} (otomatis diterjemahkan)...`
-					: `Mengunduh "${selectedComic.title}" Ch. ${chNum}...`
+					? `Mengunduh "${destName}" Ch. ${chNum} (otomatis diterjemahkan)...`
+					: `Mengunduh "${destName}" Ch. ${chNum}...`
 			);
 			await loadTasks();
 		} catch (err) {
@@ -313,12 +341,14 @@
 		const title = quickTitle.trim();
 		const chapter = quickChapter.trim();
 		if (!title || !chapter || submittingQuick) return;
+		const effectiveBook = selectedTargetBook ?? findMatchingBook(title);
 		submittingQuick = true;
 		try {
 			await apiFetch<DownloadTask>('/downloader/download', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
+					comic_id: effectiveBook?.id,
 					title,
 					chapter,
 					source: selectedSource,
@@ -326,10 +356,11 @@
 					auto_translate: autoTranslate
 				})
 			});
+			const destName = effectiveBook ? effectiveBook.title : title;
 			onNotify(
 				autoTranslate
-					? `Unduh cepat "${title}" Ch. ${chapter} dimulai (otomatis masuk antrean translasi).`
-					: `Unduh cepat "${title}" Ch. ${chapter} dimulai.`
+					? `Unduh cepat "${destName}" Ch. ${chapter} dimulai (otomatis masuk antrean translasi).`
+					: `Unduh cepat "${destName}" Ch. ${chapter} dimulai.`
 			);
 			quickChapter = '';
 			await loadTasks();
@@ -344,20 +375,24 @@
 		const key = `${comic.slug}/${ch.name}`;
 		if (enqueueingKey) return;
 		enqueueingKey = key;
+		const effectiveBook =
+			selectedTargetBook ?? findMatchingBook(comic.slug) ?? findMatchingBook(comic.title_guess);
 		try {
 			const job = await apiFetch<{ id: string }>('/downloader/enqueue-local', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
+					comic_id: effectiveBook?.id,
 					slug: comic.slug,
 					chapter_dir: ch.name,
-					title: comic.title_guess,
+					title: effectiveBook?.title || comic.title_guess,
 					chapter: ch.chapter_number,
 					raw_mode: 'original'
 				})
 			});
+			const destName = effectiveBook ? effectiveBook.title : comic.title_guess;
 			onNotify(
-				`"${comic.title_guess}" Ch. ${ch.chapter_number} (${ch.page_count} hal) masuk antrean translasi.`
+				`"${destName}" Ch. ${ch.chapter_number} (${ch.page_count} hal) masuk antrean translasi.`
 			);
 			await onEnqueued();
 			if (job?.id) {
@@ -448,6 +483,43 @@
 					{localComics.length}
 				</span>
 			</button>
+		</div>
+	</div>
+
+	<!-- Target Book Selector (keeps Memory & Glossary locked to chosen Book) -->
+	<div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#131317]/65 px-4 py-3">
+		<div class="flex items-center gap-2.5 text-xs">
+			<BookMarked class="h-4 w-4 shrink-0 text-emerald-400" />
+			<div>
+				<span class="font-semibold text-zinc-100">Target Buku (Memory &amp; Glossary):</span>
+				<span class="ml-1 text-zinc-400">
+					{#if selectedTargetBook}
+						Semua unduhan &amp; translasi akan dikunci ke buku <strong class="text-emerald-300">{selectedTargetBook.title}</strong>.
+					{:else}
+						Otomatis cocokkan ke buku yang ada di Rak Komik (atau buka langsung dari dalam Buku).
+					{/if}
+				</span>
+			</div>
+		</div>
+		<div class="flex items-center gap-2">
+			<select
+				bind:value={targetBookId}
+				class="max-w-[260px] rounded-lg border border-white/10 bg-[#0B0B0D] px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-emerald-500/60"
+			>
+				<option value="">Otomatis (Cocokkan / Buat Baru)</option>
+				{#each comics as c (c.id)}
+					<option value={c.id}>{c.title}</option>
+				{/each}
+			</select>
+			{#if targetBookId}
+				<button
+					type="button"
+					onclick={() => (targetBookId = '')}
+					class="rounded-lg border border-white/10 bg-[#0B0B0D] px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-white"
+				>
+					Reset
+				</button>
+			{/if}
 		</div>
 	</div>
 
@@ -802,6 +874,7 @@
 				<div class="space-y-2.5">
 					{#each filteredLocalComics as comic (comic.slug)}
 						{@const isOpen = expandedSlugs[comic.slug] ?? comic.chapters.length <= 3}
+						{@const matchedBook = selectedTargetBook ?? findMatchingBook(comic.slug) ?? findMatchingBook(comic.title_guess)}
 						<div class="overflow-hidden rounded-xl border border-white/[0.08] bg-[#0B0B0D]">
 							<button
 								type="button"
@@ -809,7 +882,15 @@
 								class="flex w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-white/[0.02]"
 							>
 								<div class="min-w-0">
-									<div class="truncate text-sm font-semibold text-zinc-100">{comic.title_guess}</div>
+									<div class="flex flex-wrap items-center gap-2">
+										<span class="truncate text-sm font-semibold text-zinc-100">{comic.title_guess}</span>
+										{#if matchedBook}
+											<span class="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+												<BookMarked class="h-2.5 w-2.5" />
+												Buku: {matchedBook.title}
+											</span>
+										{/if}
+									</div>
 									<div class="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] text-zinc-500">
 										<span>{comic.slug}</span>
 										<span>·</span>

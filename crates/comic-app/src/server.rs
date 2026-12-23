@@ -23,7 +23,7 @@ use comic_translate::ComicMemory;
 use comic_typeset::{FontStyle, SingleRegionRenderParams, TextAlign};
 use rusqlite::{OptionalExtension, params};
 use rust_embed::Embed;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read;
@@ -78,6 +78,12 @@ pub fn build_router(runtime: Arc<PipelineRuntime>) -> Router {
         .route(
             "/comics/{comic_id}/memory",
             get(get_comic_memory).put(put_comic_memory),
+        )
+        .route(
+            "/comics/{comic_id}/raw-link",
+            get(get_comic_raw_link)
+                .put(put_comic_raw_link)
+                .delete(delete_comic_raw_link),
         )
         .route("/memory/{slug}", get(get_slug_memory).put(put_slug_memory))
         .route("/chapters/merged/images", get(get_merged_chapter_images))
@@ -331,7 +337,13 @@ async fn post_unload_models(State(rt): State<AppState>) -> Json<Value> {
 
 async fn get_settings(State(rt): State<AppState>) -> Response {
     match rt.db.list_settings() {
-        Ok(rows) => Json(rows).into_response(),
+        Ok(rows) => {
+            let visible: Vec<_> = rows
+                .into_iter()
+                .filter(|r| !r.key.starts_with("comic_raw_link:"))
+                .collect();
+            Json(visible).into_response()
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -2951,6 +2963,25 @@ fn dir_size_bytes(path: &Path) -> u64 {
 
 // ── Native Comic RAW Downloader & Local Downloads Browser ──────────────────
 
+pub(crate) fn resolve_comic_book_identity(
+    rt: &PipelineRuntime,
+    comic_id: &str,
+) -> Option<(String, String, String)> {
+    let cid = comic_id.trim();
+    if cid.is_empty() {
+        return None;
+    }
+    let conn = rt.db.open().ok()?;
+    conn.query_row(
+        "SELECT id, title, slug FROM comics WHERE id = ? LIMIT 1",
+        params![cid],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
 pub(crate) fn enqueue_chapter_from_local_dir(
     rt: &PipelineRuntime,
     src_dir: &Path,
@@ -2958,6 +2989,7 @@ pub(crate) fn enqueue_chapter_from_local_dir(
     chapter_in: &str,
     provider_in: Option<&str>,
     raw_mode_in: Option<&str>,
+    comic_id_in: Option<&str>,
 ) -> Result<comic_core::JobRow> {
     let mut files: Vec<PathBuf> = Vec::new();
     for ent in std::fs::read_dir(src_dir)? {
@@ -2987,30 +3019,74 @@ pub(crate) fn enqueue_chapter_from_local_dir(
         ));
     }
 
-    let mut title = title_in.trim().to_string();
-    if title.is_empty() {
-        title = "Tanpa Judul".to_string();
-    }
-    let candidate_slug = folder_slug(&title, "komik");
-    // Prefer exact existing comic title in Rak Komik if slug matches (keeps casing & memory consistent)
-    if let Ok(conn) = rt.db.open() {
-        if let Ok(Some(existing_title)) = conn
-            .query_row(
-                "SELECT title FROM comics WHERE lower(slug) = lower(?) LIMIT 1",
-                params![candidate_slug],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-        {
-            if !existing_title.trim().is_empty() {
-                title = existing_title;
+    let explicit_book = comic_id_in.and_then(|cid| resolve_comic_book_identity(rt, cid));
+    let (explicit_cid, title, title_slug) = if let Some((cid, b_title, b_slug)) = explicit_book {
+        (Some(cid), b_title, b_slug)
+    } else {
+        let mut t = title_in.trim().to_string();
+        if t.is_empty() {
+            t = "Tanpa Judul".to_string();
+        }
+        let candidate_slug = folder_slug(&t, "komik");
+        // Prefer exact existing comic title in Rak Komik if slug matches (keeps casing & memory consistent)
+        if let Ok(conn) = rt.db.open() {
+            if let Ok(Some((existing_id, existing_title, existing_slug))) = conn
+                .query_row(
+                    "SELECT id, title, slug FROM comics WHERE lower(slug) = lower(?) LIMIT 1",
+                    params![candidate_slug],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+            {
+                if !existing_title.trim().is_empty() {
+                    return enqueue_chapter_from_local_dir_resolved(
+                        rt,
+                        &files,
+                        existing_title,
+                        existing_slug,
+                        Some(existing_id),
+                        chapter_in,
+                        provider_in,
+                        raw_mode_in,
+                    );
+                }
             }
         }
-    }
+        let slug = folder_slug(&t, "komik");
+        (None, t, slug)
+    };
 
+    enqueue_chapter_from_local_dir_resolved(
+        rt,
+        &files,
+        title,
+        title_slug,
+        explicit_cid,
+        chapter_in,
+        provider_in,
+        raw_mode_in,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_chapter_from_local_dir_resolved(
+    rt: &PipelineRuntime,
+    files: &[PathBuf],
+    title: String,
+    title_slug: String,
+    explicit_cid: Option<String>,
+    chapter_in: &str,
+    provider_in: Option<&str>,
+    raw_mode_in: Option<&str>,
+) -> Result<comic_core::JobRow> {
     let chapter = chapter_in.trim();
     let chapter = if chapter.is_empty() { "1" } else { chapter }.to_string();
-    let title_slug = folder_slug(&title, "komik");
     let ch_slug = folder_slug(&chapter, "1");
 
     let job_uuid = Uuid::new_v4().to_string();
@@ -3077,9 +3153,13 @@ pub(crate) fn enqueue_chapter_from_local_dir(
     });
 
     if let Ok(conn) = rt.db.open() {
-        if let Some(resolved_cid) =
-            ensure_comic_book_for_job(&conn, &title, &title_slug, None, now_unix_f64())
-        {
+        if let Some(resolved_cid) = ensure_comic_book_for_job(
+            &conn,
+            &title,
+            &title_slug,
+            explicit_cid.as_deref(),
+            now_unix_f64(),
+        ) {
             options["comic_id"] = json!(resolved_cid);
         }
     }
@@ -3094,6 +3174,76 @@ pub(crate) fn enqueue_chapter_from_local_dir(
             Err(e)
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ComicRawLink {
+    source: String,
+    #[serde(alias = "mangaId")]
+    manga_id: String,
+    #[serde(default, alias = "rawTitle")]
+    raw_title: String,
+    #[serde(default)]
+    cover: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+fn raw_link_setting_key(comic_id: &str) -> String {
+    format!("comic_raw_link:{}", comic_id.trim())
+}
+
+async fn get_comic_raw_link(
+    State(rt): State<AppState>,
+    AxumPath(comic_id): AxumPath<String>,
+) -> Response {
+    if resolve_comic_book_identity(&rt, &comic_id).is_none() {
+        return api_err(StatusCode::NOT_FOUND, "Buku komik tidak ditemukan");
+    }
+    let key = raw_link_setting_key(&comic_id);
+    let raw = rt.db.get_setting(&key, "").unwrap_or_default();
+    if raw.trim().is_empty() {
+        return Json(json!({ "linked": false, "link": null })).into_response();
+    }
+    match serde_json::from_str::<ComicRawLink>(&raw) {
+        Ok(link) => Json(json!({ "linked": true, "link": link })).into_response(),
+        Err(_) => Json(json!({ "linked": false, "link": null })).into_response(),
+    }
+}
+
+async fn put_comic_raw_link(
+    State(rt): State<AppState>,
+    AxumPath(comic_id): AxumPath<String>,
+    Json(mut body): Json<ComicRawLink>,
+) -> Response {
+    if resolve_comic_book_identity(&rt, &comic_id).is_none() {
+        return api_err(StatusCode::NOT_FOUND, "Buku komik tidak ditemukan");
+    }
+    body.source = body.source.trim().to_string();
+    body.manga_id = body.manga_id.trim().to_string();
+    body.raw_title = body.raw_title.trim().to_string();
+    if body.source.is_empty() || body.manga_id.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "source dan manga_id wajib diisi");
+    }
+    let key = raw_link_setting_key(&comic_id);
+    match serde_json::to_string(&body)
+        .map_err(anyhow::Error::from)
+        .and_then(|serialized| rt.db.set_setting(&key, &serialized))
+    {
+        Ok(()) => Json(json!({ "linked": true, "link": body })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn delete_comic_raw_link(
+    State(rt): State<AppState>,
+    AxumPath(comic_id): AxumPath<String>,
+) -> Response {
+    let key = raw_link_setting_key(&comic_id);
+    if let Ok(conn) = rt.db.open() {
+        let _ = conn.execute("DELETE FROM settings WHERE key = ?", params![key]);
+    }
+    Json(json!({ "linked": false, "link": null })).into_response()
 }
 
 async fn get_downloader_sources(State(rt): State<AppState>) -> Response {
@@ -3248,6 +3398,8 @@ struct EnqueueLocalBody {
     provider: Option<String>,
     #[serde(alias = "rawMode")]
     raw_mode: Option<String>,
+    #[serde(default, alias = "comicId")]
+    comic_id: Option<String>,
 }
 
 async fn post_downloader_enqueue_local(
@@ -3290,6 +3442,7 @@ async fn post_downloader_enqueue_local(
         &chapter,
         body.provider.as_deref(),
         body.raw_mode.as_deref(),
+        body.comic_id.as_deref(),
     ) {
         Ok(job) => (StatusCode::CREATED, Json(job)).into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -3580,5 +3733,132 @@ mod tests {
         assert!(!pmeta.join("typeset.png").exists());
         assert!(out_png.exists());
     }
+
+    #[tokio::test]
+    async fn comic_raw_link_and_book_bound_local_enqueue_preserve_book_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::from_env();
+        cfg.root_dir = dir.path().to_path_buf();
+        cfg.db_path = dir.path().join("translator.sqlite3");
+        cfg.jobs_dir = dir.path().join("jobs");
+        cfg.incoming_dir = dir.path().join("incoming");
+        cfg.memory_dir = dir.path().join("memory");
+        cfg.memory_analysis_dir = dir.path().join("memory-analysis");
+        cfg.raw_downloads_dir = dir.path().join("raw-downloads");
+        cfg.api_token = None;
+        let workspace_assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        cfg.typeset_font = workspace_assets.join("fonts/wildwords/CC Wild Words Roman.ttf");
+        cfg.typeset_font_italic = workspace_assets.join("fonts/wildwords/CC Wild Words Italic.ttf");
+        cfg.typeset_font_bold_italic =
+            workspace_assets.join("fonts/wildwords/CC Wild Words Bold Italic.ttf");
+        cfg.logo_stamp_path = workspace_assets.join("branding/watermark.png");
+        let rt = PipelineRuntime::build(cfg).unwrap();
+        let app = build_router(rt.clone());
+
+        // 1. Create a Book in Rak Komik
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/comics")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"title":"The Devil and the Ice Witch","category":"manhwa"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let book: Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        let comic_id = book["id"].as_str().unwrap().to_string();
+
+        // 2. PUT & GET /api/comics/{id}/raw-link
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/comics/{comic_id}/raw-link"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"source":"thunder","manga_id":"devil-ice-123","raw_title":"Devil & Ice"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/comics/{comic_id}/raw-link"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let link_val: Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(link_val["linked"], true);
+        assert_eq!(link_val["link"]["source"], "thunder");
+        assert_eq!(link_val["link"]["manga_id"], "devil-ice-123");
+
+        // Ensure GET /api/settings hides internal comic_raw_link:* keys
+        let res = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/settings").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let settings_val: Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !settings_val
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["key"].as_str().unwrap_or("").starts_with("comic_raw_link:"))
+        );
+
+        // 3. Stage a local RAW folder with a DIFFERENT raw slug ("devil-ice-alt") and enqueue bound to comic_id
+        let ch_dir = dir.path().join("raw-downloads/devil-ice-alt/chapter-28");
+        std::fs::create_dir_all(&ch_dir).unwrap();
+        image::RgbImage::from_pixel(64, 64, image::Rgb([255, 255, 255]))
+            .save(ch_dir.join("001.png"))
+            .unwrap();
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/downloader/enqueue-local")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"comic_id":"{comic_id}","slug":"devil-ice-alt","chapter_dir":"chapter-28","title":"Devil & Ice","chapter":"28"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let job: Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(job["options"]["comic_id"], comic_id);
+        assert_eq!(job["options"]["comic_title"], "The Devil and the Ice Witch");
+        assert_eq!(job["options"]["title_slug"], "the-devil-and-the-ice-witch");
+    }
 }
+
 

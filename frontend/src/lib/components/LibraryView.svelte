@@ -22,6 +22,7 @@
 		Layers
 	} from 'lucide-svelte';
 	import StatusBadge from './StatusBadge.svelte';
+	import BookDownloaderPanel from './BookDownloaderPanel.svelte';
 	import { apiFetch, formatRelativeTime, type Comic, type Chapter, type Job } from '$lib/api';
 
 	let {
@@ -59,6 +60,7 @@
 
 	// Opened Book state
 	let selectedComicId = $state<string | null>(null);
+	let bookSubTab = $state<'chapters' | 'downloader'>('chapters');
 	let chapters = $state<Chapter[]>([]);
 	let loadingChapters = $state(false);
 	let chapterSortDesc = $state(true);
@@ -199,6 +201,7 @@
 
 	async function openBook(comic: Comic) {
 		selectedComicId = comic.id;
+		bookSubTab = 'chapters';
 		renamingBook = false;
 		confirmDeleteBook = false;
 		confirmDeleteChapterId = null;
@@ -208,6 +211,7 @@
 
 	function closeBook() {
 		selectedComicId = null;
+		bookSubTab = 'chapters';
 		chapters = [];
 		renamingBook = false;
 		confirmDeleteBook = false;
@@ -714,6 +718,18 @@
 
 						<button
 							type="button"
+							onclick={() => (bookSubTab = bookSubTab === 'downloader' ? 'chapters' : 'downloader')}
+							class="inline-flex items-center gap-2 rounded-xl border px-4 py-2.5 text-xs font-semibold transition {bookSubTab ===
+							'downloader'
+								? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+								: 'border-white/12 bg-[#1A1A21] text-zinc-100 hover:border-white/20 hover:bg-[#22222B]'}"
+						>
+							<Download class="h-4 w-4 text-emerald-400" />
+							Unduh RAW &amp; Auto-TL
+						</button>
+
+						<button
+							type="button"
 							onclick={() =>
 								onOpenMemory({
 									title: selectedComic.title,
@@ -766,16 +782,37 @@
 			</section>
 		{/if}
 
-		<!-- Chapter List Section -->
-		<section class="space-y-3">
-			<div class="flex flex-wrap items-center justify-between gap-3">
-				<div class="flex items-center gap-2.5">
-					<h2 class="text-sm font-bold tracking-tight text-white">Daftar Chapter</h2>
-					<span class="rounded-md bg-white/[0.06] px-2 py-0.5 font-mono text-[11px] text-zinc-400">
+		<!-- Book Sub-View Switcher: Daftar Chapter vs Downloader RAW Buku Ini -->
+		<div class="flex flex-wrap items-center justify-between gap-3">
+			<div class="inline-flex items-center gap-1 rounded-xl border border-white/[0.08] bg-[#131317] p-1">
+				<button
+					type="button"
+					onclick={() => (bookSubTab = 'chapters')}
+					class="inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition {bookSubTab ===
+					'chapters'
+						? 'bg-[#E5484D] text-white'
+						: 'text-zinc-400 hover:text-zinc-100'}"
+				>
+					<Layers class="h-3.5 w-3.5" />
+					Daftar Chapter
+					<span class="rounded bg-white/15 px-1.5 py-0.5 font-mono text-[10px]">
 						{chapters.length}
 					</span>
-				</div>
+				</button>
+				<button
+					type="button"
+					onclick={() => (bookSubTab = 'downloader')}
+					class="inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition {bookSubTab ===
+					'downloader'
+						? 'bg-[#E5484D] text-white'
+						: 'text-zinc-400 hover:text-zinc-100'}"
+				>
+					<Download class="h-3.5 w-3.5" />
+					Unduh RAW Buku Ini
+				</button>
+			</div>
 
+			{#if bookSubTab === 'chapters'}
 				<div class="flex items-center gap-2">
 					<button
 						type="button"
@@ -800,7 +837,24 @@
 						</button>
 					{/if}
 				</div>
-			</div>
+			{/if}
+		</div>
+
+		{#if bookSubTab === 'downloader'}
+			<BookDownloaderPanel
+				comic={selectedComic}
+				bookChapters={chapters}
+				onEnqueued={async () => {
+					await onRefresh();
+					if (selectedComic) {
+						await loadChapters(selectedComic.id, true);
+					}
+				}}
+				{onNotify}
+			/>
+		{:else}
+		<!-- Chapter List Section -->
+		<section class="space-y-3">
 
 			{#if showEmptyChapterForm}
 				<form
@@ -844,14 +898,24 @@
 					<p class="mt-1 max-w-sm text-xs text-zinc-400">
 						Unggah raw PNG/JPG/ZIP untuk langsung menerjemahkan chapter pertama dari <strong class="text-zinc-200">{selectedComic.title}</strong>.
 					</p>
-					<button
-						type="button"
-						onclick={openChapterUploadModal}
-						class="mt-4 inline-flex items-center gap-2 rounded-xl bg-[#E5484D] px-4 py-2 text-xs font-semibold text-white hover:bg-[#F2555A]"
-					>
-						<UploadCloud class="h-3.5 w-3.5" />
-						Kerjakan Chapter Pertama
-					</button>
+					<div class="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+						<button
+							type="button"
+							onclick={() => (bookSubTab = 'downloader')}
+							class="inline-flex items-center gap-2 rounded-xl bg-[#E5484D] px-4 py-2 text-xs font-semibold text-white hover:bg-[#F2555A]"
+						>
+							<Download class="h-3.5 w-3.5" />
+							Unduh RAW &amp; Auto-TL
+						</button>
+						<button
+							type="button"
+							onclick={openChapterUploadModal}
+							class="inline-flex items-center gap-2 rounded-xl border border-white/12 bg-[#1A1A21] px-4 py-2 text-xs font-semibold text-zinc-100 hover:bg-[#23232D]"
+						>
+							<UploadCloud class="h-3.5 w-3.5" />
+							Unggah Manual
+						</button>
+					</div>
 				</div>
 			{:else}
 				<div class="overflow-hidden rounded-2xl border border-white/[0.08] bg-[#131317] divide-y divide-white/[0.06]">
@@ -980,6 +1044,7 @@
 				</div>
 			{/if}
 		</section>
+		{/if}
 	</div>
 
 	<!-- ======================================================================= -->

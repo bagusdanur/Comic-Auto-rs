@@ -19,6 +19,8 @@ const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KH
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadTask {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comic_id: Option<String>,
     pub title: String,
     pub slug: String,
     pub chapter: String,
@@ -49,6 +51,8 @@ pub struct DownloadRequest {
     pub manga_id: Option<String>,
     #[serde(alias = "chapterId")]
     pub chapter_id: Option<String>,
+    #[serde(default, alias = "comicId")]
+    pub comic_id: Option<String>,
     pub mode: Option<String>,
     #[serde(default, alias = "autoTranslate")]
     pub auto_translate: bool,
@@ -219,14 +223,26 @@ impl DownloaderState {
     }
 
     pub fn spawn_download(rt: Arc<PipelineRuntime>, req: DownloadRequest) -> DownloadTask {
-        let title = req
-            .title
+        let requested_comic_id = req
+            .comic_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("manga")
-            .to_string();
-        let slug = folder_slug(&title, "tanpa-judul");
+            .filter(|s| !s.is_empty());
+        let resolved_book =
+            requested_comic_id.and_then(|cid| crate::server::resolve_comic_book_identity(&rt, cid));
+        let (comic_id, title, slug) = if let Some((cid, b_title, b_slug)) = resolved_book {
+            (Some(cid), b_title, b_slug)
+        } else {
+            let t = req
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("manga")
+                .to_string();
+            let s = folder_slug(&t, "tanpa-judul");
+            (None, t, s)
+        };
         let chapter = req
             .chapter
             .as_deref()
@@ -248,6 +264,7 @@ impl DownloaderState {
         let now = now_unix_f64();
         let task = DownloadTask {
             id: Uuid::new_v4().to_string(),
+            comic_id: comic_id.clone(),
             title: title.clone(),
             slug: slug.clone(),
             chapter: chapter.clone(),
@@ -269,7 +286,18 @@ impl DownloaderState {
         let task_id = task.id.clone();
         let rt_bg = rt.clone();
         tokio::spawn(async move {
-            if let Err(err) = run_download_task(rt_bg.clone(), &task_id, req, title, slug, chapter, mode).await {
+            if let Err(err) = run_download_task(
+                rt_bg.clone(),
+                &task_id,
+                req,
+                comic_id,
+                title,
+                slug,
+                chapter,
+                mode,
+            )
+            .await
+            {
                 warn!(task_id = %task_id, error = %err, "RAW download task failed");
                 rt_bg.downloader.update_task(&task_id, |t| {
                     t.state = "FAILED".to_string();
@@ -286,6 +314,7 @@ async fn run_download_task(
     rt: Arc<PipelineRuntime>,
     task_id: &str,
     req: DownloadRequest,
+    comic_id: Option<String>,
     title: String,
     slug: String,
     chapter: String,
@@ -482,6 +511,7 @@ async fn run_download_task(
             &chapter_label,
             None,
             Some(&mode),
+            comic_id.as_deref(),
         )?;
         created_job_id = Some(job.id);
     }
