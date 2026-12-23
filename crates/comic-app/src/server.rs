@@ -106,6 +106,19 @@ pub fn build_router(runtime: Arc<PipelineRuntime>) -> Router {
             patch(patch_region).delete(delete_region),
         )
         .route("/models/unload", post(post_unload_models))
+        .route("/downloader/sources", get(get_downloader_sources))
+        .route("/downloader/search", get(get_downloader_search))
+        .route("/downloader/chapters", get(get_downloader_chapters))
+        .route("/downloader/tasks", get(get_downloader_tasks))
+        .route("/downloader/download", post(post_downloader_download))
+        .route(
+            "/downloader/local",
+            get(get_downloader_local).delete(delete_downloader_local),
+        )
+        .route(
+            "/downloader/enqueue-local",
+            post(post_downloader_enqueue_local),
+        )
         .layer(middleware::from_fn_with_state(
             runtime.clone(),
             bearer_auth_middleware,
@@ -2934,6 +2947,353 @@ fn dir_size_bytes(path: &Path) -> u64 {
         }
     }
     total
+}
+
+// ── Native Comic RAW Downloader & Local Downloads Browser ──────────────────
+
+pub(crate) fn enqueue_chapter_from_local_dir(
+    rt: &PipelineRuntime,
+    src_dir: &Path,
+    title_in: &str,
+    chapter_in: &str,
+    provider_in: Option<&str>,
+    raw_mode_in: Option<&str>,
+) -> Result<comic_core::JobRow> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for ent in std::fs::read_dir(src_dir)? {
+        let ent = ent?;
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if SUPPORTED_INPUT_EXTS.contains(&ext.as_str()) {
+            files.push(p);
+        }
+    }
+    files.sort_by(|a, b| {
+        let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        crate::downloader::natural_cmp(an, bn)
+    });
+    if files.is_empty() {
+        return Err(anyhow::anyhow!(
+            "Tidak ada file gambar valid di {}",
+            src_dir.display()
+        ));
+    }
+
+    let mut title = title_in.trim().to_string();
+    if title.is_empty() {
+        title = "Tanpa Judul".to_string();
+    }
+    let candidate_slug = folder_slug(&title, "komik");
+    // Prefer exact existing comic title in Rak Komik if slug matches (keeps casing & memory consistent)
+    if let Ok(conn) = rt.db.open() {
+        if let Ok(Some(existing_title)) = conn
+            .query_row(
+                "SELECT title FROM comics WHERE lower(slug) = lower(?) LIMIT 1",
+                params![candidate_slug],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        {
+            if !existing_title.trim().is_empty() {
+                title = existing_title;
+            }
+        }
+    }
+
+    let chapter = chapter_in.trim();
+    let chapter = if chapter.is_empty() { "1" } else { chapter }.to_string();
+    let title_slug = folder_slug(&title, "komik");
+    let ch_slug = folder_slug(&chapter, "1");
+
+    let job_uuid = Uuid::new_v4().to_string();
+    let job_root = rt
+        .cfg
+        .jobs_dir
+        .join("library")
+        .join(&title_slug)
+        .join(format!("chapter-{ch_slug}"))
+        .join(&job_uuid);
+    let original_dir = job_root.join("original");
+    let output_dir = job_root.join("output");
+    std::fs::create_dir_all(&original_dir)?;
+    std::fs::create_dir_all(&output_dir)?;
+
+    let mut staged_files = Vec::with_capacity(files.len());
+    let mut original_names = Vec::with_capacity(files.len());
+    for (idx, src) in files.iter().enumerate() {
+        let fname = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("page.webp");
+        original_names.push(fname.to_string());
+        let dest = original_dir.join(format!("{:03}_{}", idx + 1, fname));
+        if let Err(e) = std::fs::copy(src, &dest) {
+            let _ = std::fs::remove_dir_all(&job_root);
+            return Err(e.into());
+        }
+        staged_files.push(dest);
+    }
+
+    let first_input = staged_files[0].clone();
+    let output_zip = output_dir.join("chapter-translated.zip");
+    let provider = provider_in
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&rt.cfg.default_provider)
+        .to_string();
+    let raw_mode = raw_mode_in
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("original")
+        .to_string();
+
+    let mut options = json!({
+        "provider": provider,
+        "comic_title": title,
+        "title_slug": title_slug,
+        "chapter": chapter,
+        "pipeline_engine": "v5",
+        "layout_engine": "v5",
+        "hybrid_mode": rt.clean.active_inpaint_mode_label(),
+        "raw_input_mode": raw_mode,
+        "clean_only": false,
+        "min_y": 0,
+        "crop_top": 0,
+        "crop_bottom": 0,
+        "original_filename": format!("{} images", original_names.len()),
+        "original_names": original_names,
+        "input_files": staged_files
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .collect::<Vec<_>>(),
+    });
+
+    if let Ok(conn) = rt.db.open() {
+        if let Some(resolved_cid) =
+            ensure_comic_book_for_job(&conn, &title, &title_slug, None, now_unix_f64())
+        {
+            options["comic_id"] = json!(resolved_cid);
+        }
+    }
+
+    match rt
+        .db
+        .enqueue_job(&first_input, &output_zip, Some(&output_zip), &options)
+    {
+        Ok(job) => Ok(job),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&job_root);
+            Err(e)
+        }
+    }
+}
+
+async fn get_downloader_sources(State(rt): State<AppState>) -> Response {
+    if !crate::downloader::DownloaderState::is_configured(&rt.cfg) {
+        return Json(json!({
+            "configured": false,
+            "sources": [],
+            "default": "mangadex",
+            "downloads_dir": rt.cfg.raw_downloads_dir.to_string_lossy().to_string(),
+        }))
+        .into_response();
+    }
+    match rt.downloader.fetch_sources(&rt.cfg).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct DownloaderSearchQuery {
+    q: Option<String>,
+    source: Option<String>,
+}
+
+async fn get_downloader_search(
+    State(rt): State<AppState>,
+    Query(q): Query<DownloaderSearchQuery>,
+) -> Response {
+    let query = q.q.unwrap_or_default().trim().to_string();
+    if query.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "Kata kunci pencarian (q) wajib diisi");
+    }
+    let source = q
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mangadex");
+    match rt.downloader.search(&rt.cfg, &query, source).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct DownloaderChaptersQuery {
+    source: Option<String>,
+    manga_id: Option<String>,
+    #[serde(rename = "mangaId")]
+    manga_id_camel: Option<String>,
+}
+
+async fn get_downloader_chapters(
+    State(rt): State<AppState>,
+    Query(q): Query<DownloaderChaptersQuery>,
+) -> Response {
+    let manga_id = q
+        .manga_id
+        .or(q.manga_id_camel)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if manga_id.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "manga_id wajib diisi");
+    }
+    let source = q
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mangadex");
+    match rt.downloader.chapters(&rt.cfg, source, &manga_id).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn get_downloader_tasks(State(rt): State<AppState>) -> Response {
+    Json(rt.downloader.list_tasks()).into_response()
+}
+
+async fn post_downloader_download(
+    State(rt): State<AppState>,
+    Json(body): Json<crate::downloader::DownloadRequest>,
+) -> Response {
+    if !crate::downloader::DownloaderState::is_configured(&rt.cfg) {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "RAW_API_URL / RAW_API_KEY belum terkonfigurasi di server",
+        );
+    }
+    let has_title = body
+        .title
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_manga = body
+        .manga_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_title && !has_manga {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "Isi minimal judul komik atau pilih komik dari hasil pencarian",
+        );
+    }
+    let task = crate::downloader::DownloaderState::spawn_download(rt, body);
+    (StatusCode::ACCEPTED, Json(task)).into_response()
+}
+
+async fn get_downloader_local(State(rt): State<AppState>) -> Response {
+    let items = crate::downloader::list_local_downloads(&rt.cfg.raw_downloads_dir);
+    Json(json!({
+        "downloads_dir": rt.cfg.raw_downloads_dir.to_string_lossy().to_string(),
+        "comics": items,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct DeleteLocalQuery {
+    slug: Option<String>,
+    chapter: Option<String>,
+}
+
+async fn delete_downloader_local(
+    State(rt): State<AppState>,
+    Query(q): Query<DeleteLocalQuery>,
+) -> Response {
+    let slug = q.slug.unwrap_or_default().trim().to_string();
+    if slug.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "slug wajib diisi");
+    }
+    match crate::downloader::delete_local_download(
+        &rt.cfg.raw_downloads_dir,
+        &slug,
+        q.chapter.as_deref(),
+    ) {
+        Ok(()) => Json(json!({ "ok": true, "slug": slug, "chapter": q.chapter })).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct EnqueueLocalBody {
+    slug: String,
+    #[serde(alias = "chapterDir")]
+    chapter_dir: String,
+    title: Option<String>,
+    chapter: Option<String>,
+    provider: Option<String>,
+    #[serde(alias = "rawMode")]
+    raw_mode: Option<String>,
+}
+
+async fn post_downloader_enqueue_local(
+    State(rt): State<AppState>,
+    Json(body): Json<EnqueueLocalBody>,
+) -> Response {
+    let dir = match crate::downloader::resolve_local_chapter_dir(
+        &rt.cfg.raw_downloads_dir,
+        body.slug.trim(),
+        body.chapter_dir.trim(),
+    ) {
+        Ok(d) => d,
+        Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let title = body
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::downloader::slug_to_title(body.slug.trim()));
+    let chapter = body
+        .chapter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            body.chapter_dir
+                .trim()
+                .strip_prefix("chapter-")
+                .or_else(|| body.chapter_dir.trim().strip_prefix("ch-"))
+                .unwrap_or(body.chapter_dir.trim())
+                .to_string()
+        });
+    match enqueue_chapter_from_local_dir(
+        &rt,
+        &dir,
+        &title,
+        &chapter,
+        body.provider.as_deref(),
+        body.raw_mode.as_deref(),
+    ) {
+        Ok(job) => (StatusCode::CREATED, Json(job)).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 #[cfg(test)]

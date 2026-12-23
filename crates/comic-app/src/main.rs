@@ -1,4 +1,5 @@
 mod cleanup;
+mod downloader;
 mod pipeline;
 mod server;
 mod worker;

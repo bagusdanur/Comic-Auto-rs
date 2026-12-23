@@ -62,6 +62,9 @@ pub struct AppConfig {
     pub logo_stamp_corner: String,
     pub logo_stamp_outline: u32,
     pub logo_stamp_outline_rgb: [u8; 3],
+    pub raw_api_url: String,
+    pub raw_api_key: String,
+    pub raw_downloads_dir: PathBuf,
 }
 
 impl AppConfig {
@@ -257,6 +260,60 @@ impl AppConfig {
             logo_stamp_corner: env_or("LOGO_STAMP_CORNER", "left").to_ascii_lowercase(),
             logo_stamp_outline: env_or("LOGO_STAMP_OUTLINE", "6").parse().unwrap_or(6),
             logo_stamp_outline_rgb: outline_rgb,
+            raw_api_url: {
+                let dl_root = env::var("RAW_DOWNLOADER_DIR")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        let vps = PathBuf::from("/data/workspace/downloader");
+                        if vps.is_dir() {
+                            vps
+                        } else {
+                            root_dir.join("downloader")
+                        }
+                    });
+                let raw_env = load_kv_file(&dl_root.join("raw.env"));
+                env::var("RAW_API_URL")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .or_else(|| raw_env.get("RAW_API_URL").cloned().filter(|v| !v.trim().is_empty()))
+                    .unwrap_or_default()
+                    .trim_end_matches('/')
+                    .to_string()
+            },
+            raw_api_key: {
+                let dl_root = env::var("RAW_DOWNLOADER_DIR")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        let vps = PathBuf::from("/data/workspace/downloader");
+                        if vps.is_dir() {
+                            vps
+                        } else {
+                            root_dir.join("downloader")
+                        }
+                    });
+                let raw_env = load_kv_file(&dl_root.join("raw.env"));
+                env::var("RAW_API_KEY")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .or_else(|| raw_env.get("RAW_API_KEY").cloned().filter(|v| !v.trim().is_empty()))
+                    .unwrap_or_default()
+            },
+            raw_downloads_dir: env::var("RAW_DOWNLOADS_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| resolve_rel(&s))
+                .unwrap_or_else(|| {
+                    let vps_dl = PathBuf::from("/data/workspace/downloader/downloads");
+                    if vps_dl.is_dir() || PathBuf::from("/data/workspace/downloader").is_dir() {
+                        vps_dl
+                    } else {
+                        root_dir.join("data/downloads")
+                    }
+                }),
             root_dir,
         }
     }

@@ -9,18 +9,20 @@
 		AlertCircle,
 		X,
 		Menu,
-		BookPlus
+		BookPlus,
+		CloudDownload
 	} from 'lucide-svelte';
 	import QueueView from '$lib/components/QueueView.svelte';
 	import EditorView from '$lib/components/EditorView.svelte';
 	import LibraryView from '$lib/components/LibraryView.svelte';
+	import DownloaderView from '$lib/components/DownloaderView.svelte';
 	import SettingsView from '$lib/components/SettingsView.svelte';
 	import WebtoonReader from '$lib/components/WebtoonReader.svelte';
 	import MemoryModal from '$lib/components/MemoryModal.svelte';
 	import { apiFetch, type Comic, type Job, type SystemStatus } from '$lib/api';
 	import { onMount } from 'svelte';
 
-	type TabKey = 'library' | 'queue' | 'editor' | 'settings';
+	type TabKey = 'library' | 'downloader' | 'queue' | 'editor' | 'settings';
 
 	let activeTab = $state<TabKey>('library');
 	let editorJobId = $state('');
@@ -162,6 +164,7 @@
 
 	const navItems: Array<{ key: TabKey; label: string; icon: typeof BookOpen }> = [
 		{ key: 'library', label: 'Rak Komik', icon: BookOpen },
+		{ key: 'downloader', label: 'Downloader', icon: CloudDownload },
 		{ key: 'queue', label: 'Antrean', icon: Layers },
 		{ key: 'editor', label: 'Editor Bubble', icon: PenSquare },
 		{ key: 'settings', label: 'Pengaturan', icon: SlidersHorizontal }
@@ -305,6 +308,12 @@
 				onOpenReader={(job) => openReader(job, 0)}
 				onOpenEditor={openEditor}
 				onOpenMemory={(t) => (memoryTarget = t)}
+				onNotify={notify}
+			/>
+		{:else if activeTab === 'downloader'}
+			<DownloaderView
+				onEnqueued={refreshAll}
+				onGoToQueue={() => (activeTab = 'queue')}
 				onNotify={notify}
 			/>
 		{:else if activeTab === 'queue'}

@@ -35,6 +35,7 @@ pub struct PipelineRuntime {
     pub clean: CleanEngine,
     pub typeset: TypesetEngine,
     pub translator: TranslationClient,
+    pub downloader: crate::downloader::DownloaderState,
 }
 
 impl PipelineRuntime {
@@ -85,6 +86,7 @@ impl PipelineRuntime {
         })?;
 
         let translator = TranslationClient::new(cfg.clone())?;
+        let downloader = crate::downloader::DownloaderState::new()?;
 
         Ok(Arc::new(Self {
             cfg,
@@ -93,6 +95,7 @@ impl PipelineRuntime {
             clean,
             typeset,
             translator,
+            downloader,
         }))
     }
 
