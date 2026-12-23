@@ -27,6 +27,8 @@
 
 	let model = $state('');
 	let fallbacks = $state('');
+	let ocrDetectorMode = $state('auto');
+	let inpaintBackend = $state('auto');
 	let visionContextEnabled = $state(true);
 	let visionModel = $state('cbai/glm-5.3-flash');
 	let minRam = $state(768);
@@ -45,6 +47,8 @@
 			const map = Object.fromEntries(rows.map((r) => [r.key, r.value]));
 			model = map.ninerouter_model || '';
 			fallbacks = map.ninerouter_fallback_models || '';
+			ocrDetectorMode = map.ocr_detector_mode || 'auto';
+			inpaintBackend = map.inpaint_backend || 'auto';
 			visionContextEnabled = (map.vision_context_enabled ?? 'true').toLowerCase() !== 'false';
 			visionModel = map.vision_model || 'cbai/glm-5.3-flash';
 			minRam = Number(map.minimum_free_ram_mb || 768);
@@ -64,6 +68,8 @@
 				poll_interval_seconds: Number(pollSecs),
 				auto_cleanup_enabled: autoCleanupEnabled,
 				auto_cleanup_days: Math.max(1, Math.min(365, Math.round(Number(autoCleanupDays || 7)))),
+				ocr_detector_mode: ocrDetectorMode,
+				inpaint_backend: inpaintBackend,
 				vision_context_enabled: visionContextEnabled,
 				vision_model: visionModel.trim() || 'cbai/glm-5.3-flash'
 			};
@@ -189,6 +195,38 @@
 					/>
 				</div>
 
+				<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+					<div>
+						<label class="mb-1.5 block text-xs font-medium text-zinc-400" for="set-ocr-det">
+							Detector Teks OCR
+						</label>
+						<select
+							id="set-ocr-det"
+							bind:value={ocrDetectorMode}
+							class="w-full rounded-lg border border-white/[0.08] bg-[#0B0B0D] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-[#E5484D]"
+						>
+							<option value="auto">Auto (PP-OCR Cepat — Rekomendasi CPU)</option>
+							<option value="hybrid">Hybrid (PP-OCR + CTD-INT8 Mask &amp; Blok)</option>
+							<option value="ctd">CTD Penuh (Font Komik / Stylized)</option>
+							<option value="ppocr">PP-OCR DBNet Saja</option>
+						</select>
+					</div>
+					<div>
+						<label class="mb-1.5 block text-xs font-medium text-zinc-400" for="set-inpaint">
+							Engine Inpainting Artwork
+						</label>
+						<select
+							id="set-inpaint"
+							bind:value={inpaintBackend}
+							class="w-full rounded-lg border border-white/[0.08] bg-[#0B0B0D] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-[#E5484D]"
+						>
+							<option value="auto">Auto (MI-GAN Cepat CPU)</option>
+							<option value="migan">MI-GAN 512 (27 MB, Cepat)</option>
+							<option value="lama">LaMa FP32 (197 MB, Berat)</option>
+						</select>
+					</div>
+				</div>
+
 				<div class="rounded-xl border border-white/[0.08] bg-[#0B0B0D]/80 p-3.5">
 					<div class="flex items-center justify-between gap-2">
 						<div>
@@ -302,7 +340,7 @@
 				<div>
 					<h2 class="text-sm font-semibold text-zinc-100">Runtime Rust &amp; Sesi ONNX</h2>
 					<p class="mt-0.5 text-xs text-zinc-400">
-						Single binary terpadu: Axum API, SvelteKit UI, Queue Worker, PP-OCRv6 ONNX, LaMa ONNX.
+						Single binary terpadu: Axum API, SvelteKit UI, CTD + PP-OCR ONNX, MI-GAN + LaMa ONNX.
 					</p>
 				</div>
 				<button
@@ -356,9 +394,19 @@
 					</div>
 				</div>
 
-				<div class="mt-4 grid grid-cols-2 gap-3">
+				<div class="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
 					<div class="flex items-center justify-between rounded-lg border border-white/[0.08] bg-[#0B0B0D] px-3 py-2.5 text-xs">
-						<span class="text-zinc-300">PP-OCRv6 ONNX (Det + Rec)</span>
+						<span class="text-zinc-300">Comic Text Detector (CTD)</span>
+						<span class="inline-flex items-center gap-1 font-medium {status.models.ctdReady ? 'text-emerald-400' : 'text-amber-400'}">
+							{#if status.models.ctdReady}
+								<CheckCircle2 class="h-3.5 w-3.5" /> Siap
+							{:else}
+								<XCircle class="h-3.5 w-3.5" /> Fallback
+							{/if}
+						</span>
+					</div>
+					<div class="flex items-center justify-between rounded-lg border border-white/[0.08] bg-[#0B0B0D] px-3 py-2.5 text-xs">
+						<span class="text-zinc-300">PP-OCR ONNX (Det + Rec)</span>
 						<span class="inline-flex items-center gap-1 font-medium {status.models.ocrReady ? 'text-emerald-400' : 'text-rose-400'}">
 							{#if status.models.ocrReady}
 								<CheckCircle2 class="h-3.5 w-3.5" /> Siap
@@ -368,7 +416,17 @@
 						</span>
 					</div>
 					<div class="flex items-center justify-between rounded-lg border border-white/[0.08] bg-[#0B0B0D] px-3 py-2.5 text-xs">
-						<span class="text-zinc-300">LaMa ONNX Inpainter</span>
+						<span class="text-zinc-300">MI-GAN 512 ONNX (Cepat)</span>
+						<span class="inline-flex items-center gap-1 font-medium {status.models.miganReady ? 'text-emerald-400' : 'text-amber-400'}">
+							{#if status.models.miganReady}
+								<CheckCircle2 class="h-3.5 w-3.5" /> Siap
+							{:else}
+								<XCircle class="h-3.5 w-3.5" /> Fallback
+							{/if}
+						</span>
+					</div>
+					<div class="flex items-center justify-between rounded-lg border border-white/[0.08] bg-[#0B0B0D] px-3 py-2.5 text-xs">
+						<span class="text-zinc-300">LaMa ONNX (Heavy)</span>
 						<span class="inline-flex items-center gap-1 font-medium {status.models.lamaReady ? 'text-emerald-400' : 'text-amber-400'}">
 							{#if status.models.lamaReady}
 								<CheckCircle2 class="h-3.5 w-3.5" /> Siap

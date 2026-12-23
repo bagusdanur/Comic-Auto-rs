@@ -3,13 +3,13 @@ use comic_branding::{
     LogoStampConfig, PageCrop, apply_full_page_branding_with_inpaint, build_chapter_webp_archive,
     detect_credit_card_bands, is_promo_only_page, stamp_logo_in_memory, validate_quality_v2,
 };
-use comic_clean::{CleanEngine, CleanEngineConfig, analyze_surfaces};
+use comic_clean::{CleanEngine, CleanEngineConfig, InpaintBackend, analyze_surfaces};
 use comic_core::{
     AppConfig, Database, DialogueGroup, JobRow, PipelineStatus,
     raw_join::prepare_joined_inputs,
     resource::SystemSnapshot,
 };
-use comic_ocr::{GroupingConfig, OcrEngine, OcrEngineConfig};
+use comic_ocr::{GroupingConfig, OcrDetectorMode, OcrEngine, OcrEngineConfig};
 use comic_translate::{ChapterContext, ComicMemory, ProviderKind, TranslationClient};
 use comic_typeset::{TypesetConfig, TypesetEngine};
 use image::{RgbImage, imageops};
@@ -24,6 +24,7 @@ pub const SUPPORTED_INPUT_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "avif"
 struct PrefetchedPage {
     source_img: RgbImage,
     ocr_result: comic_core::OcrResult,
+    neural_text_mask: Option<image::GrayImage>,
     ocr_seconds: f64,
 }
 
@@ -41,11 +42,20 @@ impl PipelineRuntime {
         let db = Database::new(&cfg.db_path);
         db.init()?;
 
+        let saved_detector_mode = db
+            .get_setting("ocr_detector_mode", &cfg.ocr_detector_mode)
+            .unwrap_or_else(|_| cfg.ocr_detector_mode.clone());
+        let saved_inpaint_backend = db
+            .get_setting("inpaint_backend", &cfg.inpaint_backend)
+            .unwrap_or_else(|_| cfg.inpaint_backend.clone());
+
         let ocr = OcrEngine::new(OcrEngineConfig {
             det_model_path: cfg.ocr_det_model.clone(),
             rec_model_path: cfg.ocr_rec_model.clone(),
             dict_path: cfg.ocr_dict_path.clone(),
             cls_model_path: cfg.ocr_cls_model.clone(),
+            ctd_model_path: cfg.ctd_model.clone(),
+            detector_mode: OcrDetectorMode::from_str_lossy(&saved_detector_mode),
             intra_threads: cfg.onnx_threads,
             tile_height: cfg.tile_height,
             tile_overlap: cfg.tile_overlap,
@@ -56,6 +66,8 @@ impl PipelineRuntime {
 
         let clean = CleanEngine::new(CleanEngineConfig {
             lama_model_path: cfg.lama_model.clone(),
+            migan_model_path: cfg.migan_model.clone(),
+            preferred_backend: InpaintBackend::from_str_lossy(&saved_inpaint_backend),
             intra_threads: cfg.onnx_threads,
             idle_unload_after: Duration::from_secs(cfg.model_idle_unload_secs),
             strict_artwork_inpaint: true,
@@ -100,12 +112,19 @@ impl PipelineRuntime {
         let source_img = image::open(input_path)
             .with_context(|| format!("failed to decode {}", input_path.display()))?
             .to_rgb8();
+        let det_mode = self
+            .db
+            .get_setting("ocr_detector_mode", &self.cfg.ocr_detector_mode)
+            .unwrap_or_else(|_| self.cfg.ocr_detector_mode.clone());
+        self.ocr
+            .set_detector_mode(OcrDetectorMode::from_str_lossy(&det_mode));
         let t0 = Instant::now();
-        let ocr_result = self.ocr.recognize_page(&source_img)?;
+        let (ocr_result, neural_text_mask) = self.ocr.recognize_page_with_mask(&source_img)?;
         let ocr_seconds = round2(t0.elapsed().as_secs_f64());
         Ok(PrefetchedPage {
             source_img,
             ocr_result,
+            neural_text_mask,
             ocr_seconds,
         })
     }
@@ -173,8 +192,15 @@ impl PipelineRuntime {
         let PrefetchedPage {
             source_img,
             ocr_result,
+            neural_text_mask,
             ocr_seconds,
         } = prefetched;
+        let inpaint_pref = self
+            .db
+            .get_setting("inpaint_backend", &self.cfg.inpaint_backend)
+            .unwrap_or_else(|_| self.cfg.inpaint_backend.clone());
+        self.clean
+            .set_preferred_backend(InpaintBackend::from_str_lossy(&inpaint_pref));
         let (w, h) = source_img.dimensions();
         let mut durations = HashMap::new();
         durations.insert("OCR".into(), ocr_seconds);
@@ -251,11 +277,7 @@ impl PipelineRuntime {
                 peak_rss_mb: ocr_result.peak_rss_mb,
                 pipeline_engine: "rust-v5".into(),
                 layout_engine: "v5".into(),
-                hybrid_mode: if self.clean.lama_model_present() {
-                    "rust-lama-onnx".into()
-                } else {
-                    "rust-deterministic".into()
-                },
+                hybrid_mode: self.clean.active_inpaint_mode_label().into(),
                 passthrough: true,
                 passthrough_reason: Some(if promo_only {
                     "SOURCE_PROMO_ONLY".into()
@@ -330,10 +352,14 @@ impl PipelineRuntime {
             serde_json::to_string_pretty(&surface_map)?,
         )?;
 
-        // Stage 5: Text Removal + LaMa ONNX Inpainting (in-memory)
+        // Stage 5: Text Removal + Neural ONNX Inpainting (MI-GAN fast CPU / LaMa) with optional CTD pixel mask
         let t0 = Instant::now();
-        let (cleaned_img, _debug_mask, removal_report) =
-            self.clean.clean_page(&source_img, &groups, &surface_map)?;
+        let (cleaned_img, _debug_mask, removal_report) = self.clean.clean_page_with_text_mask(
+            &source_img,
+            &groups,
+            &surface_map,
+            neural_text_mask.as_ref(),
+        )?;
         durations.insert("REMOVAL".into(), round2(t0.elapsed().as_secs_f64()));
         cleaned_img.save(page_meta_dir.join("cleaned.png"))?;
         std::fs::write(

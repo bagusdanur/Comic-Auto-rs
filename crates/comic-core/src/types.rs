@@ -126,6 +126,9 @@ pub struct OcrRegion {
     pub polygon: Vec<[i32; 2]>,
     #[serde(default)]
     pub angle_deg: f32,
+    /// Optional neural dialogue-block index assigned by Comic Text Detector (`blk` head).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +140,9 @@ pub struct OcrResult {
     pub peak_rss_mb: f64,
     pub backend: String,
     pub regions: Vec<OcrRegion>,
+    /// Optional neural text-block bounding boxes detected by Comic Text Detector (`blk` head).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_blocks: Vec<BBox>,
 }
 
 /// Merged dialogue bubble/caption group ready for translation and typesetting.

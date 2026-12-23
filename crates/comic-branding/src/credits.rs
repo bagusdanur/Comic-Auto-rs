@@ -1377,6 +1377,7 @@ mod tests {
                     bbox: BBox::new(30, 40, 160, 36),
                     polygon: vec![],
                     angle_deg: 0.0,
+                    block_id: None,
                 },
                 OcrRegion {
                     id: "r2".into(),
@@ -1385,6 +1386,7 @@ mod tests {
                     bbox: BBox::new(32, 78, 158, 18),
                     polygon: vec![],
                     angle_deg: 0.0,
+                    block_id: None,
                 },
                 OcrRegion {
                     id: "r3".into(),
@@ -1393,6 +1395,7 @@ mod tests {
                     bbox: BBox::new(30, 200, 160, 36),
                     polygon: vec![],
                     angle_deg: 0.0,
+                    block_id: None,
                 },
                 OcrRegion {
                     id: "r4".into(),
@@ -1401,11 +1404,13 @@ mod tests {
                     bbox: BBox::new(32, 238, 158, 18),
                     polygon: vec![],
                     angle_deg: 0.0,
+                    block_id: None,
                 },
             ],
             seconds: 0.0,
             peak_rss_mb: 0.0,
             backend: "test".into(),
+            text_blocks: vec![],
         };
 
         let rep = replace_scanlator_branding(
@@ -1451,10 +1456,12 @@ mod tests {
                 bbox: BBox::new(88, 102, 132, 20),
                 polygon: vec![],
                 angle_deg: 0.0,
+                block_id: None,
             }],
             seconds: 0.0,
             peak_rss_mb: 0.0,
             backend: "test".into(),
+            text_blocks: vec![],
         };
         let rep = replace_scanlator_branding(
             &mut img,
@@ -1495,6 +1502,7 @@ mod tests {
                     bbox: BBox::new(145, 126, 198, 17),
                     polygon: vec![],
                     angle_deg: 0.0,
+                    block_id: None,
                 },
                 OcrRegion {
                     id: "r2".into(),
@@ -1503,11 +1511,13 @@ mod tests {
                     bbox: BBox::new(143, 141, 200, 17),
                     polygon: vec![],
                     angle_deg: 0.0,
+                    block_id: None,
                 },
             ],
             seconds: 0.0,
             peak_rss_mb: 0.0,
             backend: "test".into(),
+            text_blocks: vec![],
         };
         let rep = replace_scanlator_branding(&mut img, &ocr, logo, banner);
         assert_eq!(rep.pills_replaced, 1);

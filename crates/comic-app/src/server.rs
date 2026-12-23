@@ -173,7 +173,11 @@ async fn get_health(State(rt): State<AppState>) -> Json<Value> {
         "engine": "comic-auto-rs",
         "ui": "sveltekit-embedded",
         "ocr_models_present": rt.ocr.models_present(),
+        "ctd_model_present": rt.ocr.ctd_model_present(),
         "lama_model_present": rt.clean.lama_model_present(),
+        "migan_model_present": rt.clean.migan_model_present(),
+        "ocr_detector_mode": rt.ocr.detector_mode().as_str(),
+        "inpaint_backend": rt.clean.preferred_backend().as_str(),
         "process_rss_mb": (snap.process_rss_mb * 10.0).round() / 10.0,
     }))
 }
@@ -250,7 +254,11 @@ async fn get_system_status(State(rt): State<AppState>) -> Response {
         },
         "models": {
             "ocrReady": rt.ocr.models_present(),
+            "ctdReady": rt.ocr.ctd_model_present(),
             "lamaReady": rt.clean.lama_model_present(),
+            "miganReady": rt.clean.migan_model_present(),
+            "ocrDetectorMode": rt.ocr.detector_mode().as_str(),
+            "inpaintBackend": rt.clean.preferred_backend().as_str(),
         },
         "worker": {
             "status": if processing.is_some() { "processing" } else { "idle" },
@@ -369,6 +377,34 @@ async fn patch_settings(
                 if let Err(e) = rt.db.set_setting(&key, if val { "true" } else { "false" }) {
                     return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
                 }
+            }
+            "ocr_detector_mode" => {
+                let val = raw.as_str().unwrap_or("").trim().to_ascii_lowercase();
+                if !matches!(val.as_str(), "auto" | "hybrid" | "ctd" | "ppocr") {
+                    return api_err(
+                        StatusCode::BAD_REQUEST,
+                        "ocr_detector_mode must be auto, hybrid, ctd, or ppocr",
+                    );
+                }
+                if let Err(e) = rt.db.set_setting(&key, &val) {
+                    return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+                }
+                rt.ocr
+                    .set_detector_mode(comic_ocr::OcrDetectorMode::from_str_lossy(&val));
+            }
+            "inpaint_backend" => {
+                let val = raw.as_str().unwrap_or("").trim().to_ascii_lowercase();
+                if !matches!(val.as_str(), "auto" | "migan" | "lama") {
+                    return api_err(
+                        StatusCode::BAD_REQUEST,
+                        "inpaint_backend must be auto, migan, or lama",
+                    );
+                }
+                if let Err(e) = rt.db.set_setting(&key, &val) {
+                    return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+                }
+                rt.clean
+                    .set_preferred_backend(comic_clean::InpaintBackend::from_str_lossy(&val));
             }
             "ninerouter_model" | "ninerouter_fallback_models" | "vision_model" => {
                 let val = raw.as_str().unwrap_or("").trim().to_string();

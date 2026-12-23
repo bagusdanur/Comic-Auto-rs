@@ -2,7 +2,14 @@ export interface SystemStatus {
 	cpu: { cores: number; loadAverage: [number, number, number] };
 	memory: { total: number; available: number; processRssMb: number };
 	disk?: { jobsBytes: number; reclaimableBytes: number; availableBytes: number };
-	models: { ocrReady: boolean; lamaReady: boolean };
+	models: {
+		ocrReady: boolean;
+		ctdReady?: boolean;
+		lamaReady: boolean;
+		miganReady?: boolean;
+		ocrDetectorMode?: string;
+		inpaintBackend?: string;
+	};
 	worker: { status: 'idle' | 'processing'; job: { id: string; stage: string; heartbeat_at?: number } | null };
 	queue: Record<string, number>;
 	engine: string;

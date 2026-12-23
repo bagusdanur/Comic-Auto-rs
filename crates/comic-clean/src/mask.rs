@@ -14,13 +14,31 @@ pub fn is_elongated_line(width: usize, height: usize) -> bool {
 /// - Never blindly fills a rectangle across curved bubble outlines (`flat_glyph_fill_mask`).
 /// - Filters out elongated outlines via `is_elongated_line`.
 /// - Clips strictly inside the enclosed bubble interior mask when available.
-/// - Applies configurable dilation (`dilation_px`: 2px for flat bubbles, 4px anti-barcode for LaMa).
+/// - Applies configurable dilation (`dilation_px`: 2px for flat bubbles, 4px anti-barcode for inpainting).
 pub fn build_glyph_mask(
     img: &RgbImage,
     work_box: BBox,
     region_bboxes: &[BBox],
     surface: &SurfaceRegion,
     dilation_px: usize,
+) -> (Vec<u8>, usize) {
+    build_glyph_mask_with_neural(img, work_box, region_bboxes, surface, dilation_px, None)
+}
+
+/// Variant of `build_glyph_mask` that incorporates an optional full-page neural pixel-level
+/// text segmentation map (from Comic Text Detector `seg` head, values `0..255`).
+/// - On complex artwork (`!safe_for_flat_fill`): uses neural glyph pixels (`>= 100`) when detected
+///   inside the padded text lines, dramatically improving outline/gradient letter masking while
+///   preserving surrounding artwork.
+/// - On flat/gradient bubbles (`safe_for_flat_fill`): unions high-confidence neural glyph pixels
+///   (`>= 120`) inside the OCR sub-boxes before applying border protection and interior-mask clipping.
+pub fn build_glyph_mask_with_neural(
+    img: &RgbImage,
+    work_box: BBox,
+    region_bboxes: &[BBox],
+    surface: &SurfaceRegion,
+    dilation_px: usize,
+    neural_text_mask: Option<&image::GrayImage>,
 ) -> (Vec<u8>, usize) {
     let w = work_box.width.max(0) as usize;
     let h = work_box.height.max(0) as usize;
@@ -37,42 +55,73 @@ pub fn build_glyph_mask(
     } else {
         region_bboxes.to_vec()
     };
-    let sub_pad = if surface.safe_for_flat_fill { 4 } else { 3 };
 
-    for sub in sub_boxes {
-        let sx1 = (sub.x - sub_pad - work_box.x).clamp(0, work_box.width) as usize;
-        let sy1 = (sub.y - sub_pad - work_box.y).clamp(0, work_box.height) as usize;
-        let sx2 = (sub.right() + sub_pad - work_box.x).clamp(0, work_box.width) as usize;
-        let sy2 = (sub.bottom() + sub_pad - work_box.y).clamp(0, work_box.height) as usize;
-
-        for ly in sy1..sy2 {
-            for lx in sx1..sx2 {
-                let gx = (work_box.x as usize + lx) as u32;
-                let gy = (work_box.y as usize + ly) as u32;
-                if gx >= img.width() || gy >= img.height() {
-                    continue;
+    // Check whether the neural text mask has meaningful glyph coverage for this group on artwork.
+    let mut neural_only_artwork = false;
+    if !surface.safe_for_flat_fill {
+        if let Some(nmask) = neural_text_mask {
+            let mut hits = 0usize;
+            for sub in &sub_boxes {
+                let sx1 = (sub.x - 5 - work_box.x).clamp(0, work_box.width) as usize;
+                let sy1 = (sub.y - 5 - work_box.y).clamp(0, work_box.height) as usize;
+                let sx2 = (sub.right() + 5 - work_box.x).clamp(0, work_box.width) as usize;
+                let sy2 = (sub.bottom() + 5 - work_box.y).clamp(0, work_box.height) as usize;
+                for ly in sy1..sy2 {
+                    for lx in sx1..sx2 {
+                        let gx = (work_box.x as usize + lx) as u32;
+                        let gy = (work_box.y as usize + ly) as u32;
+                        if gx < nmask.width() && gy < nmask.height() && nmask.get_pixel(gx, gy)[0] >= 100 {
+                            raw_ink[ly * w + lx] = 255;
+                            hits += 1;
+                        }
+                    }
                 }
-                let p = img.get_pixel(gx, gy);
-                let luma = rgb_luma([p[0], p[1], p[2]]);
-                let color_dist = ((p[0] as i32 - fill[0] as i32).abs()
-                    + (p[1] as i32 - fill[1] as i32).abs()
-                    + (p[2] as i32 - fill[2] as i32).abs()) as f32;
+            }
+            if hits >= 16 {
+                neural_only_artwork = true;
+            } else {
+                raw_ink.fill(0);
+            }
+        }
+    }
 
-                let is_ink = if surface.is_dark {
-                    // White/bright/colored lettering on dark bubble
-                    luma - fill_luma >= 26.0 || color_dist >= 72.0
-                } else if surface.kind == comic_core::SurfaceKind::GradientBubble {
-                    // Dark letters AND bright white outlines/halos on tinted gradient bubbles
-                    (fill_luma - luma).abs() >= 20.0 || color_dist >= 44.0
-                } else if surface.safe_for_flat_fill {
-                    // Dark/colored lettering + soft anti-aliased fringe on light bubble/gutter
-                    fill_luma - luma >= 18.0 || color_dist >= 50.0
-                } else {
-                    // Artwork text: contrast relative to local ring fill
-                    (luma - fill_luma).abs() >= 28.0 || color_dist >= 72.0
-                };
-                if is_ink {
-                    raw_ink[ly * w + lx] = 255;
+    if !neural_only_artwork {
+        let sub_pad = if surface.safe_for_flat_fill { 4 } else { 3 };
+        for sub in &sub_boxes {
+            let sx1 = (sub.x - sub_pad - work_box.x).clamp(0, work_box.width) as usize;
+            let sy1 = (sub.y - sub_pad - work_box.y).clamp(0, work_box.height) as usize;
+            let sx2 = (sub.right() + sub_pad - work_box.x).clamp(0, work_box.width) as usize;
+            let sy2 = (sub.bottom() + sub_pad - work_box.y).clamp(0, work_box.height) as usize;
+
+            for ly in sy1..sy2 {
+                for lx in sx1..sx2 {
+                    let gx = (work_box.x as usize + lx) as u32;
+                    let gy = (work_box.y as usize + ly) as u32;
+                    if gx >= img.width() || gy >= img.height() {
+                        continue;
+                    }
+                    let p = img.get_pixel(gx, gy);
+                    let luma = rgb_luma([p[0], p[1], p[2]]);
+                    let color_dist = ((p[0] as i32 - fill[0] as i32).abs()
+                        + (p[1] as i32 - fill[1] as i32).abs()
+                        + (p[2] as i32 - fill[2] as i32).abs()) as f32;
+
+                    let is_ink = if surface.is_dark {
+                        // White/bright/colored lettering on dark bubble
+                        luma - fill_luma >= 26.0 || color_dist >= 72.0
+                    } else if surface.kind == comic_core::SurfaceKind::GradientBubble {
+                        // Dark letters AND bright white outlines/halos on tinted gradient bubbles
+                        (fill_luma - luma).abs() >= 20.0 || color_dist >= 44.0
+                    } else if surface.safe_for_flat_fill {
+                        // Dark/colored lettering + soft anti-aliased fringe on light bubble/gutter
+                        fill_luma - luma >= 18.0 || color_dist >= 50.0
+                    } else {
+                        // Artwork text: contrast relative to local ring fill
+                        (luma - fill_luma).abs() >= 28.0 || color_dist >= 72.0
+                    };
+                    if is_ink {
+                        raw_ink[ly * w + lx] = 255;
+                    }
                 }
             }
         }

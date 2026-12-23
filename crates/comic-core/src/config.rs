@@ -18,7 +18,10 @@ pub struct AppConfig {
     pub ocr_dict_path: PathBuf,
     pub ocr_cls_model: Option<PathBuf>,
     pub ctd_model: Option<PathBuf>,
+    pub ocr_detector_mode: String,
     pub lama_model: PathBuf,
+    pub migan_model: Option<PathBuf>,
+    pub inpaint_backend: String,
     pub onnx_threads: usize,
     pub model_idle_unload_secs: u64,
     pub tile_height: u32,
@@ -114,19 +117,23 @@ impl AppConfig {
             }
         };
 
-        let ctd_default = {
-            let local = root_dir.join("models/comictextdetector.pt.onnx");
-            if local.exists() {
-                Some(local)
-            } else {
-                let vendor = root_dir.join("vendor/xianscan/ml/models/comictextdetector.pt.onnx");
-                if vendor.exists() {
-                    Some(vendor)
-                } else {
-                    None
-                }
-            }
-        };
+        let ctd_default = [
+            "models/ctd-int8.onnx",
+            "models/comic-text-detector.onnx",
+            "models/comictextdetector.pt.onnx",
+            "vendor/xianscan/ml/models/comictextdetector.pt.onnx",
+        ]
+        .into_iter()
+        .map(|p| root_dir.join(p))
+        .find(|p| p.is_file());
+
+        let migan_default = [
+            "models/migan_pipeline_v2.onnx",
+            "models/migan.onnx",
+        ]
+        .into_iter()
+        .map(|p| root_dir.join(p))
+        .find(|p| p.is_file());
 
         Self {
             db_path: resolve_rel(&env_or("TRANSLATOR_DB", "data/translator.sqlite3")),
@@ -152,11 +159,18 @@ impl AppConfig {
                 .filter(|s| !s.is_empty())
                 .map(|s| resolve_rel(&s))
                 .or(ctd_default),
+            ocr_detector_mode: env_or("OCR_DETECTOR_MODE", "auto").to_ascii_lowercase(),
             lama_model: env::var("LAMA_MODEL_PATH")
                 .ok()
                 .filter(|s| !s.is_empty())
                 .map(|s| resolve_rel(&s))
                 .unwrap_or(lama_default),
+            migan_model: env::var("MIGAN_MODEL_PATH")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|s| resolve_rel(&s))
+                .or(migan_default),
+            inpaint_backend: env_or("INPAINT_BACKEND", "auto").to_ascii_lowercase(),
             onnx_threads: env_or("TRANSLATOR_MAX_CPU_THREADS", "2")
                 .parse()
                 .unwrap_or(2)

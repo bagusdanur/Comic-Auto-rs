@@ -212,13 +212,15 @@ fn run_benchmark(
 ) -> Result<()> {
     let mut d_ocr_ms = 0.0f64;
     let mut ocr_opt: Option<comic_core::OcrResult> = None;
+    let mut neural_mask_opt: Option<image::GrayImage> = None;
     let (img, mut groups) = if let Some(p) = path {
         let loaded = image::open(p)?.to_rgb8();
         let t_ocr = Instant::now();
-        let ocr = if runtime.ocr.models_present() {
-            Some(runtime.ocr.recognize_page(&loaded)?)
+        let (ocr, nmask) = if runtime.ocr.models_present() {
+            let (o, m) = runtime.ocr.recognize_page_with_mask(&loaded)?;
+            (Some(o), m)
         } else {
-            None
+            (None, None)
         };
         d_ocr_ms = t_ocr.elapsed().as_secs_f64() * 1000.0;
         let gs = ocr
@@ -226,6 +228,7 @@ fn run_benchmark(
             .map(|r| comic_ocr::group_ocr_regions_with_image(&r.regions, &loaded, &Default::default()))
             .unwrap_or_default();
         ocr_opt = ocr;
+        neural_mask_opt = nmask;
         (loaded, gs)
     } else {
         info!("Synthesizing 800x6000 webtoon strip with 10 enclosed speech bubbles...");
@@ -304,7 +307,10 @@ fn run_benchmark(
     let d_surf = t0.elapsed().as_secs_f64() * 1000.0;
 
     let t0 = Instant::now();
-    let (cleaned, _mask, rem) = runtime.clean.clean_page(&img, &groups, &smap)?;
+    let (cleaned, _mask, rem) =
+        runtime
+            .clean
+            .clean_page_with_text_mask(&img, &groups, &smap, neural_mask_opt.as_ref())?;
     let d_clean = t0.elapsed().as_secs_f64() * 1000.0;
 
     let t0 = Instant::now();

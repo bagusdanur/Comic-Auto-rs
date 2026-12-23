@@ -656,7 +656,7 @@ pub fn should_skip_tiny_sfx(text: &str, is_sfx: bool) -> bool {
         return true;
     }
     // Short pure Japanese Kana SFX (<= 5 chars, no Kanji/Latin, e.g. ドキ, ザッ, ゴゴゴ, ドン)
-    let is_kana = |c: char| matches!(c as u32, 0x3040..=0x30FF | 0x30FC);
+    let is_kana = |c: char| matches!(c as u32, 0x3040..=0x30FF);
     if char_len <= 5 && alnum.chars().all(is_kana) {
         return true;
     }

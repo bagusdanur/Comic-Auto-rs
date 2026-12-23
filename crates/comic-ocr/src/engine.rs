@@ -1,17 +1,66 @@
+use crate::ctd::{CtdConfig, assign_block_id, deduplicate_blocks, detect_tile_ctd};
 use crate::tiling::{deduplicate_regions, retry_better, tile_ranges};
 use anyhow::{Context, Result, anyhow};
 use comic_core::{BBox, OcrRegion, OcrResult, resource::SystemSnapshot};
-use image::{RgbImage, imageops::{self, FilterType}};
+use image::{
+    GrayImage, RgbImage,
+    imageops::{self, FilterType},
+};
 use ort::session::{Session, builder::GraphOptimizationLevel};
 use ort::value::Tensor;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 const DET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const DET_STD: [f32; 3] = [0.229, 0.224, 0.225];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OcrDetectorMode {
+    /// Auto: uses Hybrid (PP-OCR lines + CTD-INT8 blocks & artwork pixel mask) when CTD model is present,
+    /// else falls back to PP-OCR DBNet.
+    Auto = 0,
+    /// Hybrid: fast PP-OCR DBNet text lines + CTD-INT8 neural bubble blocks & artwork pixel mask
+    /// (skips blank/art-only tiles automatically).
+    Hybrid = 1,
+    /// Standalone Comic Text Detector ONNX (uses CTD `det` head when available, else Hybrid).
+    Ctd = 2,
+    /// Ultra-fast pure PaddleOCR DBNet detector (zero CTD overhead).
+    Ppocr = 3,
+}
+
+impl OcrDetectorMode {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hybrid" | "ctd-hybrid" | "ctd_hybrid" => Self::Hybrid,
+            "ctd" | "comic-text-detector" | "comic_text_detector" => Self::Ctd,
+            "ppocr" | "paddle" | "dbnet" | "legacy" | "fast" => Self::Ppocr,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Hybrid => "hybrid",
+            Self::Ctd => "ctd",
+            Self::Ppocr => "ppocr",
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Hybrid,
+            2 => Self::Ctd,
+            3 => Self::Ppocr,
+            _ => Self::Auto,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct OcrEngineConfig {
@@ -19,6 +68,8 @@ pub struct OcrEngineConfig {
     pub rec_model_path: PathBuf,
     pub dict_path: PathBuf,
     pub cls_model_path: Option<PathBuf>,
+    pub ctd_model_path: Option<PathBuf>,
+    pub detector_mode: OcrDetectorMode,
     pub intra_threads: usize,
     pub tile_height: u32,
     pub tile_overlap: u32,
@@ -27,6 +78,7 @@ pub struct OcrEngineConfig {
     pub det_thresh: f32,
     pub det_box_thresh: f32,
     pub det_unclip_ratio: f32,
+    pub ctd_cfg: CtdConfig,
     pub rec_img_height: u32,
     pub rec_max_width: u32,
     pub idle_unload_after: Duration,
@@ -39,6 +91,8 @@ impl Default for OcrEngineConfig {
             rec_model_path: PathBuf::from("models/ocr/rec.onnx"),
             dict_path: PathBuf::from("models/ocr/dict.txt"),
             cls_model_path: None,
+            ctd_model_path: None,
+            detector_mode: OcrDetectorMode::Auto,
             intra_threads: 2,
             tile_height: 1600,
             tile_overlap: 200,
@@ -47,6 +101,7 @@ impl Default for OcrEngineConfig {
             det_thresh: 0.28,
             det_box_thresh: 0.45,
             det_unclip_ratio: 1.65,
+            ctd_cfg: CtdConfig::default(),
             rec_img_height: 48,
             rec_max_width: 640,
             idle_unload_after: Duration::from_secs(180),
@@ -55,31 +110,86 @@ impl Default for OcrEngineConfig {
 }
 
 struct LoadedModels {
-    det: Session,
+    det: Option<Session>,
+    ctd: Option<Session>,
     rec: Session,
     dict: Vec<String>,
     last_used: Instant,
 }
 
-/// Lazy-loading, idle-unloading ONNX Runtime OCR engine (PP-OCRv4/v5 DBNet + CRNN/SVTR).
-/// Eliminates the 800MB+ idle memory tax of Python PaddleOCR / resident_ocr.py.
+/// Lazy-loading, idle-unloading ONNX Runtime OCR engine.
+/// Supports Hybrid (PP-OCR DBNet lines + CTD-INT8 blocks & artwork pixel mask),
+/// standalone Comic Text Detector, and fast pure PP-OCR DBNet, paired with PP-OCR Rec.
 pub struct OcrEngine {
     cfg: OcrEngineConfig,
+    detector_mode: AtomicU8,
     models: Mutex<Option<LoadedModels>>,
 }
 
 impl OcrEngine {
     pub fn new(cfg: OcrEngineConfig) -> Self {
+        let mode = cfg.detector_mode as u8;
         Self {
             cfg,
+            detector_mode: AtomicU8::new(mode),
             models: Mutex::new(None),
         }
     }
 
+    pub fn set_detector_mode(&self, mode: OcrDetectorMode) {
+        self.detector_mode.store(mode as u8, Ordering::Relaxed);
+    }
+
+    pub fn detector_mode(&self) -> OcrDetectorMode {
+        OcrDetectorMode::from_u8(self.detector_mode.load(Ordering::Relaxed))
+    }
+
+    pub fn ctd_model_present(&self) -> bool {
+        self.cfg
+            .ctd_model_path
+            .as_ref()
+            .is_some_and(|p| p.is_file())
+    }
+
     pub fn models_present(&self) -> bool {
-        self.cfg.det_model_path.is_file()
+        (self.cfg.det_model_path.is_file() || self.ctd_model_present())
             && self.cfg.rec_model_path.is_file()
             && self.cfg.dict_path.is_file()
+    }
+
+    /// Resolve effective `(need_det, need_ctd)` for the current runtime mode.
+    fn resolve_active_detectors(&self) -> (bool, bool) {
+        let has_ctd = self.ctd_model_present();
+        let has_det = self.cfg.det_model_path.is_file();
+        match self.detector_mode() {
+            // Auto prioritizes fast CPU throughput (PP-OCR DBNet ~2-7s/strip) when det.onnx exists,
+            // while Hybrid (PP-OCR + CTD-INT8) and standalone CTD remain 1-click selectable in Settings.
+            OcrDetectorMode::Auto => {
+                if has_det {
+                    (true, false)
+                } else {
+                    (false, has_ctd)
+                }
+            }
+            OcrDetectorMode::Ppocr => (true, false),
+            OcrDetectorMode::Hybrid => {
+                if has_ctd && has_det {
+                    (true, true)
+                } else if has_ctd {
+                    (false, true)
+                } else {
+                    (true, false)
+                }
+            }
+            OcrDetectorMode::Ctd => {
+                if has_ctd {
+                    // Load det too if available in case `ctd-int8.onnx` lacks a `det` line head.
+                    (has_det, true)
+                } else {
+                    (true, false)
+                }
+            }
+        }
     }
 
     /// Release ONNX sessions if idle past `idle_unload_after`. Call from a periodic housekeeping task.
@@ -101,15 +211,11 @@ impl OcrEngine {
 
     fn ensure_loaded<'a>(
         cfg: &OcrEngineConfig,
+        need_det: bool,
+        need_ctd: bool,
         slot: &'a mut Option<LoadedModels>,
     ) -> Result<&'a mut LoadedModels> {
         if slot.is_none() {
-            if !cfg.det_model_path.is_file() {
-                return Err(anyhow!(
-                    "OCR det ONNX model missing at {}",
-                    cfg.det_model_path.display()
-                ));
-            }
             if !cfg.rec_model_path.is_file() {
                 return Err(anyhow!(
                     "OCR rec ONNX model missing at {}",
@@ -123,25 +229,11 @@ impl OcrEngine {
                 ));
             }
             info!(
-                det = %cfg.det_model_path.display(),
                 rec = %cfg.rec_model_path.display(),
                 threads = cfg.intra_threads,
-                "Loading ONNX OCR sessions"
+                "Loading ONNX OCR recognition session"
             );
             let env = comic_core::shared_ort_env()?;
-            let det = Session::builder(&env)
-                .map_err(|e| anyhow!("{e}"))?
-                .with_optimization_level(GraphOptimizationLevel::Level3)
-                .map_err(|e| anyhow!("{e}"))?
-                .with_intra_threads(cfg.intra_threads)
-                .map_err(|e| anyhow!("{e}"))?
-                .commit_from_file(&cfg.det_model_path)
-                .map_err(|e| {
-                    anyhow!(
-                        "failed to load det model {}: {e}",
-                        cfg.det_model_path.display()
-                    )
-                })?;
             let rec = Session::builder(&env)
                 .map_err(|e| anyhow!("{e}"))?
                 .with_optimization_level(GraphOptimizationLevel::Level3)
@@ -166,41 +258,208 @@ impl OcrEngine {
             dict.push(" ".to_string());
 
             *slot = Some(LoadedModels {
-                det,
+                det: None,
+                ctd: None,
                 rec,
                 dict,
                 last_used: Instant::now(),
             });
         }
+
         let loaded = slot.as_mut().unwrap();
+        let env = comic_core::shared_ort_env()?;
+
+        if need_ctd && loaded.ctd.is_none() {
+            if let Some(ref ctd_path) = cfg.ctd_model_path {
+                if ctd_path.is_file() {
+                    info!(
+                        ctd = %ctd_path.display(),
+                        threads = cfg.intra_threads,
+                        "Loading Comic Text Detector ONNX session"
+                    );
+                    match Session::builder(&env)
+                        .map_err(|e| anyhow!("{e}"))?
+                        .with_optimization_level(GraphOptimizationLevel::Level1)
+                        .map_err(|e| anyhow!("{e}"))?
+                        .with_memory_pattern(false)
+                        .map_err(|e| anyhow!("{e}"))?
+                        .with_intra_threads(cfg.intra_threads)
+                        .map_err(|e| anyhow!("{e}"))?
+                        .commit_from_file(ctd_path)
+                    {
+                        Ok(sess) => {
+                            loaded.ctd = Some(sess);
+                        }
+                        Err(err) => {
+                            warn!(
+                                ctd = %ctd_path.display(),
+                                error = %err,
+                                "Failed to load Comic Text Detector ONNX; falling back to PP-OCR DBNet"
+                            );
+                        }
+                    }
+                }
+            }
+        } else if !need_ctd {
+            loaded.ctd = None;
+        }
+
+        if (need_det || loaded.ctd.is_none()) && loaded.det.is_none() {
+            if !cfg.det_model_path.is_file() {
+                return Err(anyhow!(
+                    "OCR det ONNX model missing at {}",
+                    cfg.det_model_path.display()
+                ));
+            }
+            info!(
+                det = %cfg.det_model_path.display(),
+                threads = cfg.intra_threads,
+                "Loading PP-OCR DBNet ONNX session"
+            );
+            let det = Session::builder(&env)
+                .map_err(|e| anyhow!("{e}"))?
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .map_err(|e| anyhow!("{e}"))?
+                .with_intra_threads(cfg.intra_threads)
+                .map_err(|e| anyhow!("{e}"))?
+                .commit_from_file(&cfg.det_model_path)
+                .map_err(|e| {
+                    anyhow!(
+                        "failed to load det model {}: {e}",
+                        cfg.det_model_path.display()
+                    )
+                })?;
+            loaded.det = Some(det);
+        } else if !need_det && loaded.ctd.is_some() {
+            loaded.det = None;
+        }
+
         loaded.last_used = Instant::now();
         Ok(loaded)
     }
 
-    /// Run full-page tiled OCR on an in-memory RGB image.
+    /// Run full-page tiled OCR on an in-memory RGB image (discarding optional neural text mask).
     pub fn recognize_page(&self, img: &RgbImage) -> Result<OcrResult> {
+        let (res, _) = self.recognize_page_with_mask(img)?;
+        Ok(res)
+    }
+
+    /// Run full-page tiled OCR on an in-memory RGB image, also returning the full-page
+    /// neural pixel-level text segmentation mask when Comic Text Detector ONNX is active.
+    pub fn recognize_page_with_mask(&self, img: &RgbImage) -> Result<(OcrResult, Option<GrayImage>)> {
         let started = Instant::now();
         let (width, height) = img.dimensions();
-        let ranges = tile_ranges(height, self.cfg.tile_height, self.cfg.tile_overlap);
+        let mode = self.detector_mode();
+        let (need_det, need_ctd) = self.resolve_active_detectors();
 
         let mut guard = self.models.lock();
-        let loaded = Self::ensure_loaded(&self.cfg, &mut guard)?;
+        let loaded = Self::ensure_loaded(&self.cfg, need_det, need_ctd, &mut guard)?;
+        let active_ctd = need_ctd && loaded.ctd.is_some();
+        let active_hybrid = active_ctd && loaded.det.is_some() && mode != OcrDetectorMode::Ctd;
+
+        let ranges = tile_ranges(height, self.cfg.tile_height, self.cfg.tile_overlap);
 
         let mut all_regions: Vec<OcrRegion> = Vec::new();
+        let mut all_blocks: Vec<BBox> = Vec::new();
+        let mut full_mask: Option<GrayImage> = if active_ctd {
+            Some(GrayImage::new(width, height))
+        } else {
+            None
+        };
         let mut next_idx = 1usize;
 
         for (top, bottom) in ranges {
             let tile_h = bottom - top;
             let tile = imageops::crop_imm(img, 0, top, width, tile_h).to_image();
-            let boxes = detect_boxes_dbnet(
-                &mut loaded.det,
-                &tile,
-                self.cfg.det_limit_side_len,
-                self.cfg.det_thresh,
-                self.cfg.det_box_thresh,
-                self.cfg.det_unclip_ratio,
-            )?;
-            debug!(top, bottom, count = boxes.len(), "Tile DBNet detections");
+
+            let boxes = if active_hybrid {
+                // Hybrid: fast PP-OCR DBNet finds crisp English lines & scanlator credit pills first.
+                // Only run CTD-INT8 on tiles that actually contain text (skips blank/art-only tiles!).
+                let det_sess = loaded.det.as_mut().unwrap();
+                let mut det_boxes = detect_boxes_dbnet(
+                    det_sess,
+                    &tile,
+                    self.cfg.det_limit_side_len,
+                    self.cfg.det_thresh,
+                    self.cfg.det_box_thresh,
+                    self.cfg.det_unclip_ratio,
+                )?;
+                if !det_boxes.is_empty() {
+                    let ctd_sess = loaded.ctd.as_mut().unwrap();
+                    let out = detect_tile_ctd(ctd_sess, &tile, &self.cfg.ctd_cfg)?;
+                    debug!(
+                        top,
+                        bottom,
+                        ppocr_lines = det_boxes.len(),
+                        ctd_blocks = out.block_boxes.len(),
+                        "Tile Hybrid (PP-OCR + CTD) detections"
+                    );
+                    for b in &out.block_boxes {
+                        let gb = BBox::new(b.x, b.y + top as i32, b.width, b.height).clamp(width, height);
+                        if gb.width >= 6 && gb.height >= 6 {
+                            all_blocks.push(gb);
+                        }
+                        // Recover compact stylized comic text blocks that PP-OCR DBNet missed
+                        if b.width >= 16 && b.height >= 12 && b.height <= 96 {
+                            let covered = det_boxes
+                                .iter()
+                                .any(|l| b.containment(l) >= 0.25 || b.iou(l) >= 0.15);
+                            if !covered {
+                                det_boxes.push(*b);
+                            }
+                        }
+                    }
+                    if let Some(ref mut fmask) = full_mask {
+                        blend_tile_mask_max(fmask, &out.text_mask, top, width, height);
+                    }
+                }
+                det_boxes
+            } else if active_ctd {
+                let ctd_sess = loaded.ctd.as_mut().unwrap();
+                let out = detect_tile_ctd(ctd_sess, &tile, &self.cfg.ctd_cfg)?;
+                debug!(
+                    top,
+                    bottom,
+                    lines = out.line_boxes.len(),
+                    blocks = out.block_boxes.len(),
+                    "Tile standalone CTD detections"
+                );
+                for b in &out.block_boxes {
+                    let gb = BBox::new(b.x, b.y + top as i32, b.width, b.height).clamp(width, height);
+                    if gb.width >= 6 && gb.height >= 6 {
+                        all_blocks.push(gb);
+                    }
+                }
+                if let Some(ref mut fmask) = full_mask {
+                    blend_tile_mask_max(fmask, &out.text_mask, top, width, height);
+                }
+                // If `ctd-int8.onnx` (no `det` head) was invoked in `Ctd` mode, pair with PP-OCR lines.
+                if out.line_boxes.is_empty() && loaded.det.is_some() {
+                    let det_sess = loaded.det.as_mut().unwrap();
+                    detect_boxes_dbnet(
+                        det_sess,
+                        &tile,
+                        self.cfg.det_limit_side_len,
+                        self.cfg.det_thresh,
+                        self.cfg.det_box_thresh,
+                        self.cfg.det_unclip_ratio,
+                    )?
+                } else {
+                    out.line_boxes
+                }
+            } else {
+                let det_sess = loaded.det.as_mut().unwrap();
+                let det_boxes = detect_boxes_dbnet(
+                    det_sess,
+                    &tile,
+                    self.cfg.det_limit_side_len,
+                    self.cfg.det_thresh,
+                    self.cfg.det_box_thresh,
+                    self.cfg.det_unclip_ratio,
+                )?;
+                debug!(top, bottom, count = det_boxes.len(), "Tile DBNet detections");
+                det_boxes
+            };
 
             for local_box in boxes {
                 let global_box = BBox::new(
@@ -278,6 +537,7 @@ impl OcrEngine {
                         [global_box.x, global_box.bottom()],
                     ],
                     angle_deg: 0.0,
+                    block_id: None,
                 });
                 next_idx += 1;
             }
@@ -286,19 +546,64 @@ impl OcrEngine {
         loaded.last_used = Instant::now();
         drop(guard);
 
-        let deduped = deduplicate_regions(all_regions);
+        let text_blocks = if active_ctd {
+            deduplicate_blocks(all_blocks)
+        } else {
+            Vec::new()
+        };
+        let mut deduped = deduplicate_regions(all_regions);
+        if !text_blocks.is_empty() {
+            for r in &mut deduped {
+                r.block_id = assign_block_id(&r.bbox, &text_blocks);
+            }
+        }
+
         let snap = SystemSnapshot::capture();
         let seconds = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
 
-        Ok(OcrResult {
+        let res = OcrResult {
             width,
             height,
             region_count: deduped.len(),
             seconds,
             peak_rss_mb: (snap.process_rss_mb * 10.0).round() / 10.0,
-            backend: "onnx-ppocr-rust".to_string(),
+            backend: if active_hybrid {
+                "onnx-hybrid-ppocr-ctd-rust".to_string()
+            } else if active_ctd {
+                "onnx-ctd-ppocr-rust".to_string()
+            } else {
+                "onnx-ppocr-rust".to_string()
+            },
             regions: deduped,
-        })
+            text_blocks,
+        };
+        Ok((res, full_mask))
+    }
+}
+
+fn blend_tile_mask_max(
+    full_mask: &mut GrayImage,
+    tile_mask: &GrayImage,
+    top: u32,
+    width: u32,
+    height: u32,
+) {
+    let (mw, mh) = tile_mask.dimensions();
+    let src_raw = tile_mask.as_raw();
+    let dst_raw = full_mask.as_mut();
+    let copy_w = (mw.min(width)) as usize;
+    let copy_h = (mh.min(height.saturating_sub(top))) as usize;
+    let w_stride = width as usize;
+    let mw_stride = mw as usize;
+    for ly in 0..copy_h {
+        let dst_row = (top as usize + ly) * w_stride;
+        let src_row = ly * mw_stride;
+        for lx in 0..copy_w {
+            let v = src_raw[src_row + lx];
+            if v > dst_raw[dst_row + lx] {
+                dst_raw[dst_row + lx] = v;
+            }
+        }
     }
 }
 

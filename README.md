@@ -37,8 +37,10 @@ cargo build --release
 ```
 
 ## Model ONNX
-Letakkan model ONNX (bisa langsung pakai `lama.onnx` yang sudah ada di VPS):
-- `models/lama.onnx` (atau arahkan `LAMA_MODEL_PATH`)
-- `models/ocr/det.onnx` (PP-OCRv4/v5 DBNet ONNX)
-- `models/ocr/rec.onnx` (PP-OCRv4/v5 Rec ONNX)
-- `models/ocr/dict.txt` (kamus karakter model rec)
+Letakkan model ONNX di folder `models/`:
+- `models/ctd-int8.onnx` (atau `models/comic-text-detector.onnx`) — **Comic Text Detector ONNX** (`dmMaze/comic-text-detector`, versi INT8 `39 MB` direkomendasikan untuk VPS CPU; blok dialog + pixel text mask untuk mode `hybrid` / `ctd`, auto-fallback ke `det.onnx`, diatur via `OCR_DETECTOR_MODE=auto|hybrid|ppocr|ctd` atau Dashboard Settings)
+- `models/migan_pipeline_v2.onnx` — **MI-GAN 512 ONNX** (`27 MB`, MIT, 8–10× lebih cepat & hemat RAM di CPU dibanding LaMa; auto-fallback ke `lama.onnx`, diatur via `INPAINT_BACKEND=auto|migan|lama` atau Dashboard Settings)
+- `models/lama.onnx` — LaMa ONNX fallback/heavy mode (`LAMA_MODEL_PATH`)
+- `models/ocr/det.onnx` — PP-OCR DBNet ONNX fallback
+- `models/ocr/rec.onnx` — PP-OCR Rec ONNX
+- `models/ocr/dict.txt` — kamus karakter model rec

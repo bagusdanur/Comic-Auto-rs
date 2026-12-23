@@ -1,23 +1,67 @@
-use crate::mask::build_glyph_mask;
+use crate::mask::build_glyph_mask_with_neural;
 use anyhow::{Result, anyhow};
 use comic_core::{
     BBox, DialogueGroup, RemovalGroupReport, RemovalReport, SurfaceKind, SurfaceMap, SurfaceRegion,
 };
-use image::{Rgb, RgbImage, imageops::{self, FilterType}};
+use image::{
+    Rgb, RgbImage,
+    imageops::{self, FilterType},
+};
 use ort::session::{Session, builder::GraphOptimizationLevel};
 use ort::value::Tensor;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum InpaintBackend {
+    /// Prefer MI-GAN ONNX (27 MB, 3-5x faster on CPU) when present, else LaMa ONNX.
+    Auto = 0,
+    /// Force MI-GAN ONNX (falls back to LaMa if MI-GAN file missing).
+    Migan = 1,
+    /// Force LaMa ONNX (falls back to MI-GAN if LaMa file missing).
+    Lama = 2,
+}
+
+impl InpaintBackend {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "migan" | "mi-gan" | "fast" => Self::Migan,
+            "lama" | "lama-fp32" | "heavy" => Self::Lama,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Migan => "migan",
+            Self::Lama => "lama",
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Migan,
+            2 => Self::Lama,
+            _ => Self::Auto,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CleanEngineConfig {
     pub lama_model_path: PathBuf,
+    pub migan_model_path: Option<PathBuf>,
+    pub preferred_backend: InpaintBackend,
     pub intra_threads: usize,
     pub idle_unload_after: Duration,
     pub max_lama_patch_side: u32,
+    pub max_migan_patch_side: u32,
     pub strict_artwork_inpaint: bool,
 }
 
@@ -25,52 +69,116 @@ impl Default for CleanEngineConfig {
     fn default() -> Self {
         Self {
             lama_model_path: PathBuf::from("models/lama.onnx"),
+            migan_model_path: None,
+            preferred_backend: InpaintBackend::Auto,
             intra_threads: 2,
             idle_unload_after: Duration::from_secs(180),
             max_lama_patch_side: 512,
+            max_migan_patch_side: 768,
             strict_artwork_inpaint: true,
         }
     }
 }
 
-struct LoadedLama {
+struct LoadedSession {
     session: Session,
     last_used: Instant,
 }
 
-/// Unified in-process cleaning & LaMa ONNX inpainting engine.
-/// Replaces `remove_text_test.py` + `hybrid_inpaint.py` + `xianscan_sidecar.py` (saves ~816MB idle RAM).
+/// Unified in-process cleaning & neural ONNX inpainting engine (MI-GAN 512 + LaMa).
+/// Supports dynamic runtime switching between fast CPU MI-GAN (~27 MB) and heavy LaMa (~197 MB).
 pub struct CleanEngine {
     cfg: CleanEngineConfig,
-    lama: Mutex<Option<LoadedLama>>,
+    preferred_backend: AtomicU8,
+    lama: Mutex<Option<LoadedSession>>,
+    migan: Mutex<Option<LoadedSession>>,
 }
 
 impl CleanEngine {
     pub fn new(cfg: CleanEngineConfig) -> Self {
+        let pref = cfg.preferred_backend as u8;
         Self {
             cfg,
+            preferred_backend: AtomicU8::new(pref),
             lama: Mutex::new(None),
+            migan: Mutex::new(None),
         }
+    }
+
+    pub fn set_preferred_backend(&self, backend: InpaintBackend) {
+        self.preferred_backend.store(backend as u8, Ordering::Relaxed);
+    }
+
+    pub fn preferred_backend(&self) -> InpaintBackend {
+        InpaintBackend::from_u8(self.preferred_backend.load(Ordering::Relaxed))
     }
 
     pub fn lama_model_present(&self) -> bool {
         self.cfg.lama_model_path.is_file()
     }
 
-    pub fn unload_if_idle(&self) -> bool {
-        let mut guard = self.lama.lock();
-        if let Some(ref loaded) = *guard {
-            if loaded.last_used.elapsed() >= self.cfg.idle_unload_after {
-                info!("Unloading idle LaMa ONNX session to free RAM");
-                *guard = None;
-                return true;
+    pub fn migan_model_present(&self) -> bool {
+        self.cfg
+            .migan_model_path
+            .as_ref()
+            .is_some_and(|p| p.is_file())
+    }
+
+    pub fn any_neural_inpaint_present(&self) -> bool {
+        self.migan_model_present() || self.lama_model_present()
+    }
+
+    pub fn active_inpaint_mode_label(&self) -> &'static str {
+        match self.preferred_backend() {
+            InpaintBackend::Lama => {
+                if self.lama_model_present() {
+                    "rust-lama-onnx-inprocess"
+                } else if self.migan_model_present() {
+                    "rust-migan-onnx-inprocess"
+                } else {
+                    "rust-deterministic"
+                }
+            }
+            InpaintBackend::Auto | InpaintBackend::Migan => {
+                if self.migan_model_present() {
+                    "rust-migan-onnx-inprocess"
+                } else if self.lama_model_present() {
+                    "rust-lama-onnx-inprocess"
+                } else {
+                    "rust-deterministic"
+                }
             }
         }
-        false
+    }
+
+    pub fn unload_if_idle(&self) -> bool {
+        let mut unloaded = false;
+        {
+            let mut guard = self.lama.lock();
+            if let Some(ref loaded) = *guard {
+                if loaded.last_used.elapsed() >= self.cfg.idle_unload_after {
+                    info!("Unloading idle LaMa ONNX session to free RAM");
+                    *guard = None;
+                    unloaded = true;
+                }
+            }
+        }
+        {
+            let mut guard = self.migan.lock();
+            if let Some(ref loaded) = *guard {
+                if loaded.last_used.elapsed() >= self.cfg.idle_unload_after {
+                    info!("Unloading idle MI-GAN ONNX session to free RAM");
+                    *guard = None;
+                    unloaded = true;
+                }
+            }
+        }
+        unloaded
     }
 
     pub fn force_unload(&self) {
         *self.lama.lock() = None;
+        *self.migan.lock() = None;
     }
 
     /// Clean all dialogue groups on `source` in-memory and return `(cleaned_image, debug_mask, report)`.
@@ -80,6 +188,18 @@ impl CleanEngine {
         source: &RgbImage,
         groups: &[DialogueGroup],
         surface_map: &SurfaceMap,
+    ) -> Result<(RgbImage, image::GrayImage, RemovalReport)> {
+        self.clean_page_with_text_mask(source, groups, surface_map, None)
+    }
+
+    /// Variant of `clean_page` that also accepts an optional full-page neural pixel-level text mask
+    /// from Comic Text Detector (`seg` head) to refine artwork and bubble glyph masking.
+    pub fn clean_page_with_text_mask(
+        &self,
+        source: &RgbImage,
+        groups: &[DialogueGroup],
+        surface_map: &SurfaceMap,
+        neural_text_mask: Option<&image::GrayImage>,
     ) -> Result<(RgbImage, image::GrayImage, RemovalReport)> {
         let started = Instant::now();
         let (w, h) = source.dimensions();
@@ -95,7 +215,7 @@ impl CleanEngine {
         let mut results = Vec::with_capacity(groups.len());
         let mut total_changed = 0usize;
         let mut allowed_mask_pixels = 0usize;
-        let mut lama_batches = 0usize;
+        let mut inpaint_batches = 0usize;
 
         for group in groups {
             let Some(surface) = surface_by_id.get(group.id.as_str()).copied() else {
@@ -192,8 +312,14 @@ impl CleanEngine {
 
             let work_box = group.bbox.expand(10, 10, w, h);
             let dilation = if surface.eligible_for_lama { 4 } else { 3 };
-            let (mask, mask_count) =
-                build_glyph_mask(source, work_box, &group.region_bboxes, surface, dilation);
+            let (mask, mask_count) = build_glyph_mask_with_neural(
+                source,
+                work_box,
+                &group.region_bboxes,
+                surface,
+                dilation,
+                neural_text_mask,
+            );
 
             if mask_count == 0 {
                 results.push(RemovalGroupReport {
@@ -266,9 +392,9 @@ impl CleanEngine {
                 continue;
             }
 
-            // Try in-process LaMa ONNX with generous 48px surrounding artwork context;
-            // fall back to local harmonic diffusion only if model file is absent.
-            let patch_box = work_box.expand(48, 48, w, h);
+            // Try in-process neural ONNX inpainting (MI-GAN fast CPU or LaMa) with generous
+            // 56px surrounding artwork context; fall back to harmonic diffusion if absent.
+            let patch_box = work_box.expand(56, 56, w, h);
             let mut patch_mask = vec![0u8; (patch_box.width * patch_box.height) as usize];
             for ly in 0..mh {
                 for lx in 0..mw {
@@ -280,15 +406,9 @@ impl CleanEngine {
                 }
             }
 
-            let inpaint_attempt = if self.lama_model_present() {
-                self.inpaint_patch_lama(source, patch_box, &patch_mask)
-            } else {
-                Err(anyhow!("lama.onnx not present"))
-            };
-
-            match inpaint_attempt {
-                Ok(inpainted_patch) => {
-                    lama_batches += 1;
+            match self.inpaint_patch_best(source, patch_box, &patch_mask) {
+                Ok((inpainted_patch, method_name)) => {
+                    inpaint_batches += 1;
                     let changed = composite_exact_mask(
                         &mut cleaned,
                         patch_box,
@@ -299,14 +419,14 @@ impl CleanEngine {
                     results.push(RemovalGroupReport {
                         id: group.id.clone(),
                         status: "CLEANED".to_string(),
-                        method: "lama_onnx".to_string(),
+                        method: method_name.to_string(),
                         reason: None,
                         changed_pixels: changed,
                         bbox: group.bbox,
                     });
                 }
                 Err(err) => {
-                    warn!(group = %group.id, error = %err, "LaMa ONNX unavailable; using deterministic ring diffusion");
+                    warn!(group = %group.id, error = %err, "Neural ONNX inpainting unavailable; using deterministic ring diffusion");
                     let diff_patch = inpaint_patch_diffusion(source, patch_box, &patch_mask);
                     let changed =
                         composite_exact_mask(&mut cleaned, patch_box, &diff_patch, &patch_mask);
@@ -348,18 +468,15 @@ impl CleanEngine {
             changed_pixels: total_changed,
             allowed_mask_pixels,
             outside_mask_changed_pixels: outside_changed,
-            lama_batches,
-            mode: if self.lama_model_present() {
-                "rust-lama-onnx-inprocess".to_string()
-            } else {
-                "rust-deterministic".to_string()
-            },
+            lama_batches: inpaint_batches,
+            mode: self.active_inpaint_mode_label().to_string(),
             results,
         };
         Ok((cleaned, global_mask, report))
     }
 
-    /// Run LaMa ONNX over `target_rect` using surrounding context strictly clamped inside `context_bounds`.
+    /// Run preferred neural ONNX inpainting (MI-GAN or LaMa) over `target_rect` using surrounding
+    /// context strictly clamped inside `context_bounds`.
     /// Prevents white gutter pixels below a panel border from bleeding upward into dark panel artwork.
     pub fn inpaint_rect_within_bounds(
         &self,
@@ -382,7 +499,7 @@ impl CleanEngine {
         }
         let clamped_target = BBox::new(ix1, iy1, ix2 - ix1, iy2 - iy1);
 
-        if !self.lama_model_present() {
+        if !self.any_neural_inpaint_present() {
             return Ok(false);
         }
 
@@ -409,13 +526,13 @@ impl CleanEngine {
             }
         }
 
-        match self.inpaint_patch_lama(img, patch_box, &patch_mask) {
-            Ok(inpainted_patch) => {
+        match self.inpaint_patch_best(img, patch_box, &patch_mask) {
+            Ok((inpainted_patch, _)) => {
                 composite_exact_mask(img, patch_box, &inpainted_patch, &patch_mask);
                 Ok(true)
             }
             Err(err) => {
-                warn!(error = %err, "LaMa bounded rect inpainting failed");
+                warn!(error = %err, "Neural bounded rect inpainting failed");
                 Ok(false)
             }
         }
@@ -423,7 +540,7 @@ impl CleanEngine {
 
     /// Clean an arbitrary rectangular region for the interactive Bubble Editor:
     /// - Uniform bubble interior (3px border ring std-dev <= 18.0): fast median flat fill
-    /// - Complex artwork: LaMa ONNX inpainting
+    /// - Complex artwork: preferred neural ONNX inpainting (MI-GAN or LaMa)
     /// - Fallback: harmonic diffusion
     pub fn clean_rect_for_editor(
         &self,
@@ -477,7 +594,12 @@ impl CleanEngine {
 
         let full_bounds = BBox::new(0, 0, w as i32, h as i32);
         if self.inpaint_rect_within_bounds(img, t, full_bounds)? {
-            return Ok("lama_onnx".to_string());
+            let label = match self.preferred_backend() {
+                InpaintBackend::Lama if self.lama_model_present() => "lama_onnx",
+                _ if self.migan_model_present() => "migan_onnx",
+                _ => "lama_onnx",
+            };
+            return Ok(label.to_string());
         }
 
         let patch_box = t.expand(32, 32, w, h);
@@ -496,6 +618,195 @@ impl CleanEngine {
         let diff_patch = inpaint_patch_diffusion(img, patch_box, &patch_mask);
         composite_exact_mask(img, patch_box, &diff_patch, &patch_mask);
         Ok("diffusion".to_string())
+    }
+
+    /// Dispatch patch inpainting according to `preferred_backend` (`Auto` / `Migan` / `Lama`),
+    /// returning `(inpainted_patch, method_label)`.
+    fn inpaint_patch_best(
+        &self,
+        source: &RgbImage,
+        patch_box: BBox,
+        patch_mask: &[u8],
+    ) -> Result<(RgbImage, &'static str)> {
+        let prefer_lama = self.preferred_backend() == InpaintBackend::Lama;
+        if prefer_lama {
+            if self.lama_model_present() {
+                match self.inpaint_patch_lama(source, patch_box, patch_mask) {
+                    Ok(out) => return Ok((out, "lama_onnx")),
+                    Err(err) => {
+                        warn!(error = %err, "LaMa ONNX inference failed; trying MI-GAN fallback");
+                    }
+                }
+            }
+            if self.migan_model_present() {
+                return self
+                    .inpaint_patch_migan(source, patch_box, patch_mask)
+                    .map(|out| (out, "migan_onnx"));
+            }
+        } else {
+            if self.migan_model_present() {
+                match self.inpaint_patch_migan(source, patch_box, patch_mask) {
+                    Ok(out) => return Ok((out, "migan_onnx")),
+                    Err(err) => {
+                        warn!(error = %err, "MI-GAN ONNX inference failed; trying LaMa fallback");
+                    }
+                }
+            }
+            if self.lama_model_present() {
+                return self
+                    .inpaint_patch_lama(source, patch_box, patch_mask)
+                    .map(|out| (out, "lama_onnx"));
+            }
+        }
+        Err(anyhow!("no neural ONNX inpaint model available"))
+    }
+
+    /// Run `migan_pipeline_v2.onnx` (Picsart MI-GAN 512, ~27 MB, uint8 I/O) on a single patch.
+    /// Contract:
+    /// - Input `image`: `uint8 [1, 3, H, W]` RGB (0..255)
+    /// - Input `mask`:  `uint8 [1, 1, H, W]` where `255 = keep`, `0 = fill` (inverse of LaMa!)
+    /// - Output `result`: `uint8 [1, 3, H, W]` RGB (0..255)
+    fn inpaint_patch_migan(
+        &self,
+        source: &RgbImage,
+        patch_box: BBox,
+        patch_mask: &[u8],
+    ) -> Result<RgbImage> {
+        let model_path = self
+            .cfg
+            .migan_model_path
+            .as_ref()
+            .filter(|p| p.is_file())
+            .ok_or_else(|| anyhow!("MI-GAN ONNX model missing"))?;
+
+        // Free heavy LaMa session if switching to MI-GAN to keep VPS RAM minimal.
+        *self.lama.lock() = None;
+
+        let mut guard = self.migan.lock();
+        if guard.is_none() {
+            info!(
+                model = %model_path.display(),
+                threads = self.cfg.intra_threads,
+                "Loading MI-GAN ONNX session in-process"
+            );
+            let env = comic_core::shared_ort_env()?;
+            let session = Session::builder(&env)
+                .map_err(|e| anyhow!("{e}"))?
+                .with_optimization_level(GraphOptimizationLevel::Level1)
+                .map_err(|e| anyhow!("{e}"))?
+                .with_memory_pattern(false)
+                .map_err(|e| anyhow!("{e}"))?
+                .with_intra_threads(self.cfg.intra_threads)
+                .map_err(|e| anyhow!("{e}"))?
+                .commit_from_file(model_path)
+                .map_err(|e| anyhow!("failed to load MI-GAN ONNX {}: {e}", model_path.display()))?;
+            *guard = Some(LoadedSession {
+                session,
+                last_used: Instant::now(),
+            });
+        }
+        let loaded = guard.as_mut().unwrap();
+        loaded.last_used = Instant::now();
+
+        let pw = patch_box.width as u32;
+        let ph = patch_box.height as u32;
+        let crop =
+            imageops::crop_imm(source, patch_box.x as u32, patch_box.y as u32, pw, ph).to_image();
+
+        let max_side = pw.max(ph).max(1);
+        let scale = if max_side > self.cfg.max_migan_patch_side {
+            self.cfg.max_migan_patch_side as f32 / max_side as f32
+        } else {
+            1.0
+        };
+        let work_w = ((pw as f32 * scale).round() as u32).max(16);
+        let work_h = ((ph as f32 * scale).round() as u32).max(16);
+
+        let resized_img = if work_w == pw && work_h == ph {
+            crop.clone()
+        } else {
+            imageops::resize(&crop, work_w, work_h, FilterType::Triangle)
+        };
+        let mask_img = image::GrayImage::from_raw(pw, ph, patch_mask.to_vec())
+            .ok_or_else(|| anyhow!("invalid patch mask dims"))?;
+        let resized_mask = if work_w == pw && work_h == ph {
+            mask_img
+        } else {
+            imageops::resize(&mask_img, work_w, work_h, FilterType::Nearest)
+        };
+
+        let hw = (work_w as usize) * (work_h as usize);
+        let mut img_tensor = vec![0u8; 3 * hw];
+        let mut msk_tensor = vec![255u8; hw];
+        let mut hole_pixels = 0usize;
+
+        let raw = resized_img.as_raw();
+        let mraw = resized_mask.as_raw();
+        for i in 0..hw {
+            img_tensor[i] = raw[i * 3];
+            img_tensor[hw + i] = raw[i * 3 + 1];
+            img_tensor[2 * hw + i] = raw[i * 3 + 2];
+            if mraw[i] > 0 {
+                msk_tensor[i] = 0; // 0 = fill hole in MI-GAN v2
+                hole_pixels += 1;
+            }
+        }
+        if hole_pixels == 0 {
+            return Ok(crop);
+        }
+
+        let t_img = Tensor::from_array(([1usize, 3, work_h as usize, work_w as usize], img_tensor))?;
+        let t_msk = Tensor::from_array(([1usize, 1, work_h as usize, work_w as usize], msk_tensor))?;
+
+        let input_names: Vec<String> = loaded
+            .session
+            .inputs()
+            .iter()
+            .map(|i| i.name().to_string())
+            .collect();
+        let img_name = input_names
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "image".to_string());
+        let msk_name = input_names
+            .get(1)
+            .cloned()
+            .unwrap_or_else(|| "mask".to_string());
+
+        let outputs = loaded
+            .session
+            .run(vec![(img_name, t_img), (msk_name, t_msk)])?;
+        let (_, first_val) = outputs
+            .iter()
+            .next()
+            .ok_or_else(|| anyhow!("MI-GAN ONNX returned no output"))?;
+        let (shape, data) = first_val.try_extract_tensor::<u8>()?;
+        if shape.len() != 4 {
+            return Err(anyhow!("unexpected MI-GAN output rank: {:?}", shape));
+        }
+        let oh = shape[2] as usize;
+        let ow = shape[3] as usize;
+        let ohw = oh * ow;
+
+        let mut out_work = RgbImage::new(work_w, work_h);
+        for y in 0..work_h {
+            for x in 0..work_w {
+                let idx = (y as usize) * ow + (x as usize);
+                if idx + 2 * ohw < data.len() {
+                    out_work.put_pixel(
+                        x,
+                        y,
+                        Rgb([data[idx], data[ohw + idx], data[2 * ohw + idx]]),
+                    );
+                }
+            }
+        }
+
+        if work_w == pw && work_h == ph {
+            Ok(out_work)
+        } else {
+            Ok(imageops::resize(&out_work, pw, ph, FilterType::Triangle))
+        }
     }
 
     /// Run `lama.onnx` (dynamic spatial dims, multiple of 8) on a single artwork patch.
@@ -528,7 +839,7 @@ impl CleanEngine {
                         self.cfg.lama_model_path.display()
                     )
                 })?;
-            *guard = Some(LoadedLama {
+            *guard = Some(LoadedSession {
                 session,
                 last_used: Instant::now(),
             });
@@ -538,7 +849,8 @@ impl CleanEngine {
 
         let pw = patch_box.width as u32;
         let ph = patch_box.height as u32;
-        let crop = imageops::crop_imm(source, patch_box.x as u32, patch_box.y as u32, pw, ph).to_image();
+        let crop =
+            imageops::crop_imm(source, patch_box.x as u32, patch_box.y as u32, pw, ph).to_image();
 
         // Downscale if larger than max_lama_patch_side, pad to multiple of 8
         let max_side = pw.max(ph).max(1);

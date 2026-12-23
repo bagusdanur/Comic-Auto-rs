@@ -116,6 +116,7 @@ mod tests {
             bbox: BBox::new(100, 200, 220, 32),
             polygon: vec![],
             angle_deg: 0.0,
+            block_id: None,
         };
         let sub = OcrRegion {
             id: "r2".into(),
@@ -124,6 +125,7 @@ mod tests {
             bbox: BBox::new(165, 202, 60, 28),
             polygon: vec![],
             angle_deg: 0.0,
+            block_id: None,
         };
         let res = deduplicate_regions(vec![sub, full]);
         assert_eq!(res.len(), 1);

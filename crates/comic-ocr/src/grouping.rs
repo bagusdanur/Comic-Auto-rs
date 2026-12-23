@@ -135,7 +135,10 @@ fn group_ocr_regions_inner(
             if a_rot != b_rot {
                 continue;
             }
-            if should_merge_lines_with_image(&a.bbox, &b.bbox, img) {
+            let same_ctd_block = a.block_id.is_some() && a.block_id == b.block_id;
+            if should_merge_lines_with_image(&a.bbox, &b.bbox, img)
+                || (same_ctd_block && should_merge_same_ctd_block(&a.bbox, &b.bbox, img))
+            {
                 union(&mut parent, i, j);
             }
         }
@@ -377,6 +380,93 @@ fn join_dialogue_fragments(parts: &[String]) -> String {
     out
 }
 
+/// When Comic Text Detector (`blk` head) assigns two OCR lines to the exact same neural
+/// dialogue block, allow slightly wider line spacing and emphasis font-height differences
+/// (e.g. bold shout line + normal line inside one speech bubble) while still blocking
+/// merges across dark panel/bubble borders or light-vs-dark background switches.
+fn should_merge_same_ctd_block(a: &BBox, b: &BBox, img: Option<&RgbImage>) -> bool {
+    let min_h = a.height.min(b.height).max(8) as f64;
+    let max_h = a.height.max(b.height).max(8) as f64;
+    if max_h / min_h > 3.2 {
+        return false;
+    }
+    let y_overlap = (a.bottom().min(b.bottom()) - a.y.max(b.y)) as f64;
+    let y_gap = (-y_overlap).max(0.0);
+    if y_gap > max_h * 1.9 {
+        return false;
+    }
+    let Some(im) = img else {
+        return true;
+    };
+    let (w, h) = im.dimensions();
+    if w < 16 || h < 16 {
+        return true;
+    }
+
+    let (top, bot) = if a.y <= b.y { (a, b) } else { (b, a) };
+    let gap_y1 = top.bottom().clamp(0, h as i32) as u32;
+    let gap_y2 = bot.y.clamp(0, h as i32) as u32;
+    if gap_y2 >= gap_y1 + 4 {
+        let bg_a = sample_box_bg_stats(im, *top);
+        let bg_b = sample_box_bg_stats(im, *bot);
+        let both_dark_bubble = bg_a.0 <= 90.0 && bg_b.0 <= 90.0;
+
+        let ov_x1 = top.x.max(bot.x).clamp(0, w as i32 - 1) as u32;
+        let ov_x2 = top.right().min(bot.right()).clamp(0, w as i32) as u32;
+        let (sx1, sx2) = if ov_x2 >= ov_x1 + 14 {
+            (ov_x1, ov_x2)
+        } else {
+            let cx = ((top.center_x() + bot.center_x()) * 0.5).round() as i32;
+            (
+                (cx - 12).clamp(0, w as i32 - 1) as u32,
+                (cx + 12).clamp(0, w as i32) as u32,
+            )
+        };
+        if sx2 > sx1 + 6 {
+            let span = (sx2 - sx1) as usize;
+            if both_dark_bubble {
+                for y in gap_y1..gap_y2 {
+                    let mut bright = 0usize;
+                    for x in sx1..sx2 {
+                        let p = im.get_pixel(x, y);
+                        let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                        if luma >= 200.0 {
+                            bright += 1;
+                        }
+                    }
+                    if bright * 100 >= span * 72 {
+                        return false;
+                    }
+                }
+            } else {
+                for y in gap_y1..gap_y2 {
+                    let mut dark = 0usize;
+                    for x in sx1..sx2 {
+                        let p = im.get_pixel(x, y);
+                        let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                        if luma <= 78.0 {
+                            dark += 1;
+                        }
+                    }
+                    if dark * 100 >= span * 72 {
+                        return false;
+                    }
+                }
+            }
+        }
+        if gap_y2 >= gap_y1 + 10 {
+            let a_white = bg_a.0 >= 232.0 && bg_a.1 <= 18.0;
+            let b_white = bg_b.0 >= 232.0 && bg_b.1 <= 18.0;
+            let a_colored_or_dark = bg_a.0 <= 208.0 || bg_a.1 >= 38.0;
+            let b_colored_or_dark = bg_b.0 <= 208.0 || bg_b.1 >= 38.0;
+            if (a_white && b_colored_or_dark) || (b_white && a_colored_or_dark) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +479,7 @@ mod tests {
             bbox: BBox::new(x, y, w, h),
             polygon: vec![],
             angle_deg: 0.0,
+            block_id: None,
         }
     }
 
@@ -403,6 +494,17 @@ mod tests {
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].text, "ARE YOU SERIOUS?");
         assert_eq!(groups[1].text, "NO WAY!");
+    }
+
+    #[test]
+    fn same_ctd_block_unifies_mixed_emphasis_lines() {
+        let mut r1 = mk("1", "WHAT?!", 100, 100, 140, 44);
+        r1.block_id = Some(0);
+        let mut r2 = mk("2", "you really did that?", 95, 162, 160, 16);
+        r2.block_id = Some(0);
+        let groups = group_ocr_regions(&[r1, r2], &GroupingConfig::default());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].text, "WHAT?! you really did that?");
     }
 
     #[test]
