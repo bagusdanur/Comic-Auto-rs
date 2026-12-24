@@ -4,6 +4,7 @@ export interface SystemStatus {
 	disk?: { jobsBytes: number; reclaimableBytes: number; availableBytes: number };
 	models: {
 		ocrReady: boolean;
+		koOcrReady?: boolean;
 		ctdReady?: boolean;
 		lamaReady: boolean;
 		miganReady?: boolean;
@@ -20,6 +21,7 @@ export interface Comic {
 	title: string;
 	slug: string;
 	category: string;
+	raw_language?: string;
 	created_at: number;
 	updated_at: number;
 	chapter_count: number;
@@ -47,6 +49,7 @@ export interface JobOptions {
 	title_slug?: string;
 	chapter?: string;
 	provider?: string;
+	source_language?: string;
 	raw_input_mode?: string;
 	clean_only?: boolean;
 	original_filename?: string;

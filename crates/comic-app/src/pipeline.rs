@@ -9,7 +9,7 @@ use comic_core::{
     raw_join::prepare_joined_inputs,
     resource::SystemSnapshot,
 };
-use comic_ocr::{GroupingConfig, OcrDetectorMode, OcrEngine, OcrEngineConfig};
+use comic_ocr::{GroupingConfig, OcrDetectorMode, OcrEngine, OcrEngineConfig, OcrLanguage};
 use comic_translate::{ChapterContext, ComicMemory, ProviderKind, TranslationClient};
 use comic_typeset::{TypesetConfig, TypesetEngine};
 use image::{RgbImage, imageops};
@@ -78,6 +78,8 @@ impl PipelineRuntime {
             det_model_path: cfg.ocr_det_model.clone(),
             rec_model_path: cfg.ocr_rec_model.clone(),
             dict_path: cfg.ocr_dict_path.clone(),
+            ko_rec_model_path: Some(cfg.root_dir.join("models/ocr/ko/rec.onnx")),
+            ko_dict_path: Some(cfg.root_dir.join("models/ocr/ko/dict.txt")),
             cls_model_path: cfg.ocr_cls_model.clone(),
             ctd_model_path: cfg.ctd_model.clone(),
             detector_mode: OcrDetectorMode::from_str_lossy(&saved_detector_mode),
@@ -128,9 +130,45 @@ impl PipelineRuntime {
         self.clean.unload_if_idle();
     }
 
+    /// Resolve RAW source language with priority:
+    /// `job.options.source_language` -> `settings["comic_raw_lang:<comic_id>"]` -> `settings["default_raw_language"]` -> `Auto`.
+    fn resolve_job_source_language(&self, job: &JobRow) -> OcrLanguage {
+        if let Some(raw) = job
+            .options
+            .get("source_language")
+            .or_else(|| job.options.get("raw_language"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        {
+            return OcrLanguage::from_str_lossy(raw);
+        }
+        if let Some(cid) = job
+            .options
+            .get("comic_id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            let book_lang = self
+                .db
+                .get_setting(&format!("comic_raw_lang:{cid}"), "")
+                .unwrap_or_default();
+            let trimmed = book_lang.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+                return OcrLanguage::from_str_lossy(trimmed);
+            }
+        }
+        let default_lang = self
+            .db
+            .get_setting("default_raw_language", "auto")
+            .unwrap_or_else(|_| "auto".into());
+        OcrLanguage::from_str_lossy(&default_lang)
+    }
+
     /// Decode source image and run in-process ONNX OCR (safe to run inside `spawn_blocking`
     /// while the previous page awaits network-bound LLM translation).
-    fn decode_and_ocr_page(&self, input_path: &Path) -> Result<PrefetchedPage> {
+    fn decode_and_ocr_page(&self, input_path: &Path, source_lang: OcrLanguage) -> Result<PrefetchedPage> {
         let meta_stat = std::fs::metadata(input_path)
             .with_context(|| format!("missing input image {}", input_path.display()))?;
         if meta_stat.len() == 0 {
@@ -146,7 +184,9 @@ impl PipelineRuntime {
         self.ocr
             .set_detector_mode(OcrDetectorMode::from_str_lossy(&det_mode));
         let t0 = Instant::now();
-        let (ocr_result, neural_text_mask) = self.ocr.recognize_page_with_mask(&source_img)?;
+        let (ocr_result, neural_text_mask) = self
+            .ocr
+            .recognize_page_for_language(&source_img, source_lang)?;
         let ocr_seconds = round2(t0.elapsed().as_secs_f64());
         Ok(PrefetchedPage {
             source_img,
@@ -172,8 +212,9 @@ impl PipelineRuntime {
         chapter_label: Option<&str>,
         min_y: i32,
         stamp_logo: bool,
+        source_lang: OcrLanguage,
     ) -> Result<(PipelineStatus, Vec<DialogueGroup>, Vec<comic_core::TypesetGroupReport>)> {
-        let prefetched = self.decode_and_ocr_page(input_path)?;
+        let prefetched = self.decode_and_ocr_page(input_path, source_lang)?;
         self.process_prefetched_page(
             input_path,
             output_path,
@@ -188,6 +229,7 @@ impl PipelineRuntime {
             chapter_label,
             min_y,
             stamp_logo,
+            source_lang,
         )
         .await
     }
@@ -211,6 +253,7 @@ impl PipelineRuntime {
         chapter_label: Option<&str>,
         min_y: i32,
         stamp_logo: bool,
+        source_lang: OcrLanguage,
     ) -> Result<TranslatedPageWork> {
         let total_started = Instant::now();
         std::fs::create_dir_all(page_meta_dir)?;
@@ -244,6 +287,8 @@ impl PipelineRuntime {
             &GroupingConfig {
                 min_confidence: (self.cfg.ocr_confidence_threshold - 0.15).max(0.45),
                 min_y,
+                rtl_reading_order: source_lang.is_rtl(),
+                vertical_text_mode: source_lang.supports_vertical(),
                 ..Default::default()
             },
         );
@@ -309,9 +354,14 @@ impl PipelineRuntime {
         };
 
         let t0 = Instant::now();
+        let source_lang_hint = if source_lang == OcrLanguage::Auto {
+            None
+        } else {
+            Some(source_lang.as_str())
+        };
         let tl_res = self
             .translator
-            .translate_groups_with_vision(
+            .translate_groups_with_vision_and_lang(
                 &mut groups,
                 provider,
                 model_override,
@@ -325,6 +375,7 @@ impl PipelineRuntime {
                 } else {
                     Some(&vision_hints)
                 },
+                source_lang_hint,
             )
             .await?;
         durations.insert("TRANSLATION".into(), round2(t0.elapsed().as_secs_f64()));
@@ -607,6 +658,7 @@ impl PipelineRuntime {
         chapter_label: Option<&str>,
         min_y: i32,
         stamp_logo: bool,
+        source_lang: OcrLanguage,
     ) -> Result<(PipelineStatus, Vec<DialogueGroup>, Vec<comic_core::TypesetGroupReport>)> {
         let work = self
             .translate_prefetched_page(
@@ -623,6 +675,7 @@ impl PipelineRuntime {
                 chapter_label,
                 min_y,
                 stamp_logo,
+                source_lang,
             )
             .await?;
         self.render_translated_page(work)
@@ -694,6 +747,16 @@ impl PipelineRuntime {
             .get("min_y")
             .and_then(|v| v.as_i64())
             .unwrap_or(0) as i32;
+        let source_lang = self.resolve_job_source_language(job);
+        if source_lang != OcrLanguage::Auto {
+            info!(
+                job_id = %job.id,
+                source_lang = source_lang.as_str(),
+                rtl = source_lang.is_rtl(),
+                vertical = source_lang.supports_vertical(),
+                "Using multilingual RAW OCR & translation mode"
+            );
+        }
 
         // Read dynamic model overrides from SQLite `settings` (matches production queue_worker.py)
         let db_model = self.db.get_setting("ninerouter_model", "")?;
@@ -769,7 +832,7 @@ impl PipelineRuntime {
             } else {
                 let rt = Arc::clone(self);
                 let path_owned = page_path.clone();
-                tokio::task::spawn_blocking(move || rt.decode_and_ocr_page(&path_owned))
+                tokio::task::spawn_blocking(move || rt.decode_and_ocr_page(&path_owned, source_lang))
                     .await
                     .map_err(|e| anyhow!("OCR task failed: {e}"))??
             };
@@ -780,7 +843,7 @@ impl PipelineRuntime {
                 let rt = Arc::clone(self);
                 let next_path = source_pages[idx + 1].clone();
                 next_ocr = Some(tokio::task::spawn_blocking(move || {
-                    rt.decode_and_ocr_page(&next_path)
+                    rt.decode_and_ocr_page(&next_path, source_lang)
                 }));
             }
 
@@ -804,6 +867,7 @@ impl PipelineRuntime {
                     chapter_label,
                     min_y,
                     stamp_logo,
+                    source_lang,
                 )
                 .await;
             let work = match translated_res {

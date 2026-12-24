@@ -192,6 +192,7 @@ async fn get_health(State(rt): State<AppState>) -> Json<Value> {
         "engine": "comic-auto-rs",
         "ui": "sveltekit-embedded",
         "ocr_models_present": rt.ocr.models_present(),
+        "ko_ocr_model_present": rt.ocr.ko_model_present(),
         "ctd_model_present": rt.ocr.ctd_model_present(),
         "lama_model_present": rt.clean.lama_model_present(),
         "migan_model_present": rt.clean.migan_model_present(),
@@ -273,6 +274,7 @@ async fn get_system_status(State(rt): State<AppState>) -> Response {
         },
         "models": {
             "ocrReady": rt.ocr.models_present(),
+            "koOcrReady": rt.ocr.ko_model_present(),
             "ctdReady": rt.ocr.ctd_model_present(),
             "lamaReady": rt.clean.lama_model_present(),
             "miganReady": rt.clean.migan_model_present(),
@@ -340,7 +342,9 @@ async fn get_settings(State(rt): State<AppState>) -> Response {
         Ok(rows) => {
             let visible: Vec<_> = rows
                 .into_iter()
-                .filter(|r| !r.key.starts_with("comic_raw_link:"))
+                .filter(|r| {
+                    !r.key.starts_with("comic_raw_link:") && !r.key.starts_with("comic_raw_lang:")
+                })
                 .collect();
             Json(visible).into_response()
         }
@@ -416,6 +420,18 @@ async fn patch_settings(
                 }
                 rt.ocr
                     .set_detector_mode(comic_ocr::OcrDetectorMode::from_str_lossy(&val));
+            }
+            "default_raw_language" => {
+                let val = raw.as_str().unwrap_or("").trim().to_ascii_lowercase();
+                if !matches!(val.as_str(), "auto" | "en" | "ko" | "ja" | "zh") {
+                    return api_err(
+                        StatusCode::BAD_REQUEST,
+                        "default_raw_language must be auto, en, ko, ja, or zh",
+                    );
+                }
+                if let Err(e) = rt.db.set_setting(&key, &val) {
+                    return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+                }
             }
             "inpaint_backend" => {
                 let val = raw.as_str().unwrap_or("").trim().to_ascii_lowercase();
@@ -628,6 +644,18 @@ async fn get_comics(State(rt): State<AppState>) -> Response {
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
+    let mut raw_lang_by_id: HashMap<String, String> = HashMap::new();
+    if let Ok(settings) = rt.db.list_settings() {
+        for s in settings {
+            if let Some(cid) = s.key.strip_prefix("comic_raw_lang:") {
+                let norm = comic_ocr::OcrLanguage::from_str_lossy(&s.value)
+                    .as_str()
+                    .to_string();
+                raw_lang_by_id.insert(cid.to_string(), norm);
+            }
+        }
+    }
+
     let mut enriched: Vec<(f64, Value)> = comics
         .into_iter()
         .map(|c| {
@@ -649,6 +677,10 @@ async fn get_comics(State(rt): State<AppState>) -> Response {
                 latest_at = latest_at.max(*ts);
             }
             let ch_count = (c.chapter_count.max(0) as usize).max(ch_set.len());
+            let raw_language = raw_lang_by_id
+                .get(&c.id)
+                .cloned()
+                .unwrap_or_else(|| "auto".into());
             (
                 latest_at,
                 json!({
@@ -656,6 +688,7 @@ async fn get_comics(State(rt): State<AppState>) -> Response {
                     "title": c.title,
                     "slug": c.slug,
                     "category": c.category,
+                    "raw_language": raw_language,
                     "created_at": c.created_at,
                     "updated_at": latest_at,
                     "chapter_count": ch_count,
@@ -821,6 +854,8 @@ fn generate_book_cover_jpeg(src: &Path, dst: &Path) -> Result<()> {
 struct ComicTitleBody {
     title: Option<String>,
     category: Option<String>,
+    #[serde(alias = "rawLanguage", alias = "source_language", alias = "sourceLanguage")]
+    raw_language: Option<String>,
 }
 
 async fn post_comic(State(rt): State<AppState>, Json(body): Json<ComicTitleBody>) -> Response {
@@ -840,6 +875,12 @@ async fn post_comic(State(rt): State<AppState>, Json(body): Json<ComicTitleBody>
         .category
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "manhwa".into());
+    let raw_language = body
+        .raw_language
+        .as_deref()
+        .map(comic_ocr::OcrLanguage::from_str_lossy)
+        .map(|l| l.as_str().to_string())
+        .unwrap_or_else(|| "auto".into());
     let slug = folder_slug(&title, "comic");
     let conn = match rt.db.open() {
         Ok(c) => c,
@@ -859,6 +900,9 @@ async fn post_comic(State(rt): State<AppState>, Json(body): Json<ComicTitleBody>
         params![id, title, slug, category, now, now],
     ) {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if raw_language != "auto" {
+        let _ = rt.db.set_setting(&format!("comic_raw_lang:{id}"), &raw_language);
     }
     let _ = std::fs::create_dir_all(rt.cfg.jobs_dir.join("library").join(&slug));
     let _ = std::fs::create_dir_all(&rt.cfg.memory_dir);
@@ -892,6 +936,7 @@ async fn post_comic(State(rt): State<AppState>, Json(body): Json<ComicTitleBody>
             "title": title,
             "slug": slug,
             "category": category,
+            "raw_language": raw_language,
             "created_at": now,
             "updated_at": now,
         })),
@@ -904,56 +949,100 @@ async fn patch_comic(
     AxumPath(comic_id): AxumPath<String>,
     Json(body): Json<ComicTitleBody>,
 ) -> Response {
-    let title: String = body
-        .title
-        .unwrap_or_default()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(120)
-        .collect();
-    if title.is_empty() {
-        return api_err(StatusCode::BAD_REQUEST, "Comic title is required");
+    let new_title_opt: Option<String> = body.title.map(|raw| {
+        raw.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(120)
+            .collect()
+    });
+    let new_lang_opt: Option<String> = body.raw_language.as_deref().map(|raw| {
+        comic_ocr::OcrLanguage::from_str_lossy(raw)
+            .as_str()
+            .to_string()
+    });
+    let wants_rename = new_title_opt.as_ref().is_some_and(|t| !t.is_empty());
+    if !wants_rename && new_lang_opt.is_none() {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "Comic title or raw_language is required",
+        );
     }
-    let slug = folder_slug(&title, "comic");
     let conn = match rt.db.open() {
         Ok(c) => c,
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    let old_slug: Option<String> = conn
-        .query_row("SELECT slug FROM comics WHERE id=?", params![comic_id], |r| {
-            r.get(0)
-        })
+    let existing: Option<(String, String)> = conn
+        .query_row(
+            "SELECT title, slug FROM comics WHERE id=?",
+            params![comic_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .optional()
         .unwrap_or(None);
-    let Some(old_slug) = old_slug else {
+    let Some((mut final_title, mut final_slug)) = existing else {
         return api_err(StatusCode::NOT_FOUND, "Comic folder not found");
     };
-    let active: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM jobs WHERE json_extract(options_json,'$.comic_id')=? AND status IN ('QUEUED','WAITING_RESOURCE','PROCESSING')",
-            params![comic_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    if active > 0 {
-        return api_err(
-            StatusCode::CONFLICT,
-            "Tunggu proses chapter selesai sebelum mengganti nama komik.",
-        );
-    }
-    let old_dir = rt.cfg.jobs_dir.join("library").join(&old_slug);
-    let new_dir = rt.cfg.jobs_dir.join("library").join(&slug);
-    if old_slug != slug && old_dir.exists() && !new_dir.exists() {
-        let _ = std::fs::rename(&old_dir, &new_dir);
-    }
     let now = now_unix_f64();
-    let _ = conn.execute(
-        "UPDATE comics SET title=?, slug=?, updated_at=? WHERE id=?",
-        params![title, slug, now, comic_id],
-    );
-    Json(json!({ "id": comic_id, "title": title, "slug": slug, "updated_at": now })).into_response()
+
+    if let Some(title) = new_title_opt.filter(|t| !t.is_empty()) {
+        let slug = folder_slug(&title, "comic");
+        if title != final_title || slug != final_slug {
+            let active: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM jobs WHERE json_extract(options_json,'$.comic_id')=? AND status IN ('QUEUED','WAITING_RESOURCE','PROCESSING')",
+                    params![comic_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if active > 0 {
+                return api_err(
+                    StatusCode::CONFLICT,
+                    "Tunggu proses chapter selesai sebelum mengganti nama komik.",
+                );
+            }
+            let old_dir = rt.cfg.jobs_dir.join("library").join(&final_slug);
+            let new_dir = rt.cfg.jobs_dir.join("library").join(&slug);
+            if final_slug != slug && old_dir.exists() && !new_dir.exists() {
+                let _ = std::fs::rename(&old_dir, &new_dir);
+            }
+            let _ = conn.execute(
+                "UPDATE comics SET title=?, slug=?, updated_at=? WHERE id=?",
+                params![title, slug, now, comic_id],
+            );
+            final_title = title;
+            final_slug = slug;
+        }
+    }
+
+    let raw_language = if let Some(lang) = new_lang_opt {
+        if let Err(e) = rt.db.set_setting(&format!("comic_raw_lang:{comic_id}"), &lang) {
+            return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+        let _ = conn.execute(
+            "UPDATE comics SET updated_at=? WHERE id=?",
+            params![now, comic_id],
+        );
+        lang
+    } else {
+        let saved = rt
+            .db
+            .get_setting(&format!("comic_raw_lang:{comic_id}"), "auto")
+            .unwrap_or_else(|_| "auto".into());
+        comic_ocr::OcrLanguage::from_str_lossy(&saved)
+            .as_str()
+            .to_string()
+    };
+
+    Json(json!({
+        "id": comic_id,
+        "title": final_title,
+        "slug": final_slug,
+        "raw_language": raw_language,
+        "updated_at": now,
+    }))
+    .into_response()
 }
 
 async fn get_comic_deletion_preview(
@@ -1043,6 +1132,13 @@ async fn delete_comic(
         params![comic_id],
     );
     let _ = conn.execute("DELETE FROM comics WHERE id=?", params![comic_id]);
+    let _ = conn.execute(
+        "DELETE FROM settings WHERE key IN (?, ?)",
+        params![
+            format!("comic_raw_lang:{comic_id}"),
+            format!("comic_raw_link:{comic_id}")
+        ],
+    );
     let dir = rt.cfg.jobs_dir.join("library").join(&slug);
     let bytes = dir_size_bytes(&dir);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1987,6 +2083,16 @@ async fn post_job(State(rt): State<AppState>, mut multipart: Multipart) -> Respo
         "original_names": original_names,
         "input_files": extracted_files.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).collect::<Vec<_>>(),
     });
+    if let Some(raw_lang) = fields
+        .get("sourceLanguage")
+        .or_else(|| fields.get("source_language"))
+        .or_else(|| fields.get("rawLanguage"))
+        .or_else(|| fields.get("raw_language"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        options["source_language"] = json!(comic_ocr::OcrLanguage::from_str_lossy(raw_lang).as_str());
+    }
     let explicit_cid = fields
         .get("comicId")
         .or_else(|| fields.get("comic_id"))
@@ -3858,6 +3964,92 @@ mod tests {
         assert_eq!(job["options"]["comic_id"], comic_id);
         assert_eq!(job["options"]["comic_title"], "The Devil and the Ice Witch");
         assert_eq!(job["options"]["title_slug"], "the-devil-and-the-ice-witch");
+    }
+
+    #[tokio::test]
+    async fn comic_raw_language_persistence_and_settings_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = test_runtime(dir.path(), None);
+        let app = build_router(rt.clone());
+
+        // 1. Create a comic with initial Korean RAW language
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/comics")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"title":"Lookism Raw KR","category":"manhwa","raw_language":"ko"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let created: Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(created["raw_language"], "ko");
+        let comic_id = created["id"].as_str().unwrap().to_string();
+
+        // 2. Language-only PATCH (no title needed) switches to Japanese RTL
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!("/api/comics/{comic_id}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"raw_language":"ja"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let patched: Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(patched["raw_language"], "ja");
+        assert_eq!(patched["title"], "Lookism Raw KR");
+
+        // 3. GET /api/comics returns persisted raw_language
+        let res = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/comics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let comics: Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        let found = comics
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"].as_str() == Some(comic_id.as_str()))
+            .unwrap();
+        assert_eq!(found["raw_language"], "ja");
+
+        // 4. GET /api/settings hides internal comic_raw_lang:* keys
+        let res = app
+            .oneshot(Request::builder().uri("/api/settings").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let settings: Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !settings
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["key"].as_str().unwrap_or("").starts_with("comic_raw_lang:"))
+        );
     }
 }
 

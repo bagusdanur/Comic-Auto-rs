@@ -468,9 +468,43 @@ pub fn build_translation_prompt_with_vision(
     chapter_label: Option<&str>,
     vision_hints: Option<&HashMap<String, String>>,
 ) -> String {
+    build_translation_prompt_with_vision_and_lang(
+        items,
+        glossary,
+        memory,
+        chapter_context,
+        chapter_label,
+        vision_hints,
+        None,
+    )
+}
+
+pub fn build_translation_prompt_with_vision_and_lang(
+    items: &[(String, String)],
+    glossary: &HashMap<String, String>,
+    memory: &ComicMemory,
+    chapter_context: &ChapterContext,
+    chapter_label: Option<&str>,
+    vision_hints: Option<&HashMap<String, String>>,
+    source_language: Option<&str>,
+) -> String {
     let mut prompt = String::with_capacity(3072);
     if let Some(ch) = chapter_label {
         prompt.push_str(&format!("Chapter: {ch}\n"));
+    }
+    if let Some(lang) = source_language.map(str::trim).filter(|s| !s.is_empty()) {
+        match lang.to_ascii_lowercase().as_str() {
+            "ko" | "kr" => prompt.push_str(
+                "Source RAW language: Korean (Manhwa). Translate natural Korean dialogue into fluent Indonesian manhwa style; map honorifics (형/오빠/누나/언니/선배/-님/-씨) accurately and consistently with the character matrix; keep Korean personal names in standard romanization.\n",
+            ),
+            "ja" | "jp" => prompt.push_str(
+                "Source RAW language: Japanese (Manga, read right-to-left). Translate natural Japanese dialogue into fluent Indonesian manga style; reflect speech registers (俺/僕/私/お前/敬語) naturally; map honorifics (-さん/-くん/-ちゃん/-先輩/-様/お兄ちゃん/お姉ちゃん) consistently.\n",
+            ),
+            "zh" | "cn" => prompt.push_str(
+                "Source RAW language: Chinese (Manhua). Translate natural Mandarin dialogue into fluent Indonesian manhua style; keep cultivation/wuxia/system titles (师兄/师姐/宗主/修炼) and Pinyin character names consistent.\n",
+            ),
+            _ => {}
+        }
     }
     if let Some(ref pol) = memory.pronoun_policy {
         if !pol.instruction.is_empty() {

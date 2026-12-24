@@ -47,6 +47,7 @@
 	let showCreateComic = $state(false);
 	let newComicTitle = $state('');
 	let newComicCategory = $state<'manhwa' | 'manga' | 'manhua'>('manhwa');
+	let newComicRawLang = $state<'auto' | 'en' | 'ko' | 'ja' | 'zh'>('auto');
 	let creatingComic = $state(false);
 
 	// Toast stack
@@ -130,11 +131,13 @@
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
 					title,
-					category: newComicCategory
+					category: newComicCategory,
+					raw_language: newComicRawLang
 				})
 			});
 			showCreateComic = false;
 			newComicTitle = '';
+			newComicRawLang = 'auto';
 			notify(`Buku komik "${title}" ditambahkan ke rak.`);
 			await refreshAll();
 			if (created?.id) {
@@ -174,6 +177,14 @@
 		{ id: 'manhwa', label: 'Manhwa', desc: 'Webtoon vertikal berwarna' },
 		{ id: 'manga', label: 'Manga', desc: 'Halaman hitam-putih / cetak' },
 		{ id: 'manhua', label: 'Manhua', desc: 'Komik gulir berwarna' }
+	];
+
+	const rawLangChoices: Array<{ id: 'auto' | 'en' | 'ko' | 'ja' | 'zh'; label: string }> = [
+		{ id: 'auto', label: 'Auto (EN / ZH)' },
+		{ id: 'en', label: 'English (EN)' },
+		{ id: 'ko', label: 'Korea (KR · Hangul)' },
+		{ id: 'ja', label: 'Jepang (JP · Vertikal RTL)' },
+		{ id: 'zh', label: 'Cina (ZH · Hanzi)' }
 	];
 </script>
 
@@ -430,6 +441,24 @@
 							</button>
 						{/each}
 					</div>
+				</div>
+
+				<div>
+					<label class="mb-1.5 block text-xs font-medium text-zinc-300" for="new-comic-lang">
+						Bahasa RAW Sumber
+					</label>
+					<select
+						id="new-comic-lang"
+						bind:value={newComicRawLang}
+						class="w-full rounded-xl border border-white/10 bg-[#0B0B0D] px-3.5 py-2.5 text-xs font-medium text-white outline-none focus:border-[#E5484D]"
+					>
+						{#each rawLangChoices as opt}
+							<option value={opt.id}>{opt.label}</option>
+						{/each}
+					</select>
+					<p class="mt-1 text-[11px] text-zinc-500">
+						Pilih <span class="text-zinc-300">Korea</span> untuk RAW Hangul, <span class="text-zinc-300">Jepang</span> untuk teks vertikal kanan-ke-kiri, atau <span class="text-zinc-300">Cina</span> untuk Manhua Hanzi.
+					</p>
 				</div>
 
 				<div class="flex justify-end gap-2 pt-2">

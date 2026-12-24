@@ -11,6 +11,10 @@ pub struct GroupingConfig {
     pub min_confidence: f32,
     pub min_y: i32,
     pub max_rotated_angle_deg: f32,
+    /// Sort bubbles right-to-left within horizontal bands (Japanese Manga).
+    pub rtl_reading_order: bool,
+    /// Enable vertical column merging and right-to-left column ordering inside bubbles (Japanese / vertical Chinese).
+    pub vertical_text_mode: bool,
 }
 
 impl Default for GroupingConfig {
@@ -19,6 +23,8 @@ impl Default for GroupingConfig {
             min_confidence: 0.55,
             min_y: 0,
             max_rotated_angle_deg: 22.0,
+            rtl_reading_order: false,
+            vertical_text_mode: false,
         }
     }
 }
@@ -46,6 +52,21 @@ fn substantive_char_count(text: &str) -> usize {
     text.chars().filter(|c| c.is_alphanumeric()).count()
 }
 
+fn is_cjk_no_space_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x30FF // CJK punctuation, Hiragana, Katakana
+            | 0x3400..=0x4DBF // CJK Unified Ext A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs (Hanzi / Kanji)
+            | 0xF900..=0xFAFF
+            | 0xFF01..=0xFF60 // Fullwidth punctuation
+    )
+}
+
+fn is_vertical_box(b: &BBox) -> bool {
+    b.height as f64 >= b.width as f64 * 1.35 && b.height >= 24
+}
+
 /// Reading-order sort using 12px row buckets so words on the same slightly tilted line
 /// sort left-to-right instead of scrambling by raw `y`.
 fn reading_order_key(bbox: &BBox) -> (i32, i32) {
@@ -57,8 +78,8 @@ fn reading_order_key(bbox: &BBox) -> (i32, i32) {
 /// Preserves production rules:
 /// - filters below `min_y`, pure punctuation noise, and ultra-low-confidence garbage
 /// - separates strongly rotated glyphs from horizontal bubble lines
-/// - merges vertically stacked lines belonging to the same bubble
-/// - orders fragments inside each group with `ROW_BUCKET = 12` reading order
+/// - merges vertically stacked lines belonging to the same bubble (and vertical columns in JP/ZH mode)
+/// - orders fragments inside each group with `ROW_BUCKET = 12` (or RTL column order in JP mode)
 pub fn group_ocr_regions(regions: &[OcrRegion], cfg: &GroupingConfig) -> Vec<DialogueGroup> {
     group_ocr_regions_inner(regions, None, cfg)
 }
@@ -93,7 +114,7 @@ fn group_ocr_regions_inner(
             if alnum == 0 {
                 return false;
             }
-            // Drop isolated 1-char low-confidence artwork noise
+            // Drop isolated 1-char low-confidence artwork noise (keep high-conf CJK/Hangul 1-char replies)
             if alnum == 1 && r.confidence < 0.85 {
                 return false;
             }
@@ -136,8 +157,13 @@ fn group_ocr_regions_inner(
                 continue;
             }
             let same_ctd_block = a.block_id.is_some() && a.block_id == b.block_id;
+            let vert_merge = cfg.vertical_text_mode
+                && should_merge_vertical_columns(&a.bbox, &b.bbox, img);
             if should_merge_lines_with_image(&a.bbox, &b.bbox, img)
-                || (same_ctd_block && should_merge_same_ctd_block(&a.bbox, &b.bbox, img))
+                || vert_merge
+                || (same_ctd_block
+                    && (should_merge_same_ctd_block(&a.bbox, &b.bbox, img)
+                        || (cfg.vertical_text_mode && should_merge_vertical_same_ctd(&a.bbox, &b.bbox))))
             {
                 union(&mut parent, i, j);
             }
@@ -154,7 +180,15 @@ fn group_ocr_regions_inner(
     let mut groups: Vec<DialogueGroup> = clusters
         .into_values()
         .map(|mut members| {
-            members.sort_by_key(|r| reading_order_key(&r.bbox));
+            let vert_count = members.iter().filter(|m| is_vertical_box(&m.bbox)).count();
+            let is_vertical_cluster =
+                cfg.vertical_text_mode && vert_count * 2 >= members.len().max(1);
+            if is_vertical_cluster {
+                // Vertical Japanese/Chinese speech bubbles read columns right-to-left, top-to-bottom.
+                members.sort_by_key(|r| (std::cmp::Reverse((r.bbox.center_x() as i32) / 14), r.bbox.y));
+            } else {
+                members.sort_by_key(|r| reading_order_key(&r.bbox));
+            }
             let mut bbox = members[0].bbox;
             let mut texts = Vec::with_capacity(members.len());
             let mut ids = Vec::with_capacity(members.len());
@@ -172,7 +206,10 @@ fn group_ocr_regions_inner(
             let joined = join_dialogue_fragments(&texts);
             let avg_conf = conf_sum / (members.len() as f32);
             let is_promo = promo_regex().is_match(&joined);
-            let is_sfx = substantive_char_count(&joined) <= 3 && members.len() == 1 && !is_promo;
+            let is_sfx = substantive_char_count(&joined) <= 3
+                && members.len() == 1
+                && !is_promo
+                && joined.is_ascii();
 
             DialogueGroup {
                 id: String::new(), // Assigned after global reading-order sort
@@ -207,11 +244,82 @@ fn group_ocr_regions_inner(
         }
     }
 
-    groups.sort_by_key(|g| (g.bbox.y / 24, g.bbox.x));
+    if cfg.rtl_reading_order {
+        // Japanese Manga reading order: top-to-bottom horizontal bands, right-to-left within each band
+        groups.sort_by_key(|g| (g.bbox.y / 80, std::cmp::Reverse(g.bbox.right())));
+    } else {
+        groups.sort_by_key(|g| (g.bbox.y / 24, g.bbox.x));
+    }
     for (idx, g) in groups.iter_mut().enumerate() {
         g.id = format!("bubble-{:03}", idx + 1);
     }
     groups
+}
+
+/// Decide whether two side-by-side vertical text columns belong to the same Japanese/Chinese bubble.
+fn should_merge_vertical_columns(a: &BBox, b: &BBox, img: Option<&RgbImage>) -> bool {
+    if !is_vertical_box(a) && !is_vertical_box(b) {
+        return false;
+    }
+    let min_w = a.width.min(b.width).max(8) as f64;
+    let max_w = a.width.max(b.width).max(8) as f64;
+    if max_w / min_w > 2.6 {
+        return false;
+    }
+    let min_h = a.height.min(b.height).max(8) as f64;
+    let y_overlap = (a.bottom().min(b.bottom()) - a.y.max(b.y)) as f64;
+    let x_overlap = (a.right().min(b.right()) - a.x.max(b.x)) as f64;
+    let x_gap = (-x_overlap).max(0.0);
+
+    // Side-by-side columns with strong vertical overlap and small horizontal spacing
+    let side_by_side = y_overlap / min_h >= 0.35 && x_gap <= (min_w * 1.45).max(22.0);
+    // Or two vertically split segments of the exact same column
+    let same_col = x_overlap / min_w >= 0.45 && (-y_overlap).max(0.0) <= min_w * 1.5;
+    if !side_by_side && !same_col {
+        return false;
+    }
+
+    let Some(im) = img else {
+        return true;
+    };
+    let (w, h) = im.dimensions();
+    if w < 16 || h < 16 || !side_by_side {
+        return true;
+    }
+    // Reject merging across a solid dark vertical bubble/panel outline between left & right columns
+    let (left, right) = if a.x <= b.x { (a, b) } else { (b, a) };
+    let gx1 = left.right().clamp(0, w as i32) as u32;
+    let gx2 = right.x.clamp(0, w as i32) as u32;
+    let sy1 = left.y.max(right.y).clamp(0, h as i32 - 1) as u32;
+    let sy2 = left.bottom().min(right.bottom()).clamp(0, h as i32) as u32;
+    if gx2 >= gx1 + 3 && sy2 > sy1 + 10 {
+        let span = (sy2 - sy1) as usize;
+        for x in gx1..gx2 {
+            let mut dark = 0usize;
+            for y in sy1..sy2 {
+                let p = im.get_pixel(x, y);
+                let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                if luma <= 78.0 {
+                    dark += 1;
+                }
+            }
+            if dark * 100 >= span * 72 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn should_merge_vertical_same_ctd(a: &BBox, b: &BBox) -> bool {
+    let min_w = a.width.min(b.width).max(8) as f64;
+    let max_w = a.width.max(b.width).max(8) as f64;
+    if max_w / min_w > 3.2 {
+        return false;
+    }
+    let x_overlap = (a.right().min(b.right()) - a.x.max(b.x)) as f64;
+    let x_gap = (-x_overlap).max(0.0);
+    x_gap <= max_w * 2.2
 }
 
 /// Decide whether two OCR line boxes belong to the same speech bubble/caption.
@@ -359,7 +467,8 @@ fn sample_box_bg_stats(img: &RgbImage, b: BBox) -> (f32, f32) {
     (lumas[lumas.len() / 2], spreads[spreads.len() / 2])
 }
 
-/// Join stacked fragments cleanly, rejoining hyphenated line breaks (`someth-` + `ing`).
+/// Join stacked fragments cleanly, rejoining hyphenated line breaks (`someth-` + `ing`)
+/// and joining CJK (Japanese/Chinese) fragments directly without artificial ASCII spaces.
 fn join_dialogue_fragments(parts: &[String]) -> String {
     let mut out = String::new();
     for part in parts {
@@ -369,8 +478,15 @@ fn join_dialogue_fragments(parts: &[String]) -> String {
         }
         if out.is_empty() {
             out.push_str(p);
-        } else if out.ends_with('-') && !out.ends_with("--") && p.chars().next().is_some_and(|c| c.is_alphabetic()) {
+        } else if out.ends_with('-')
+            && !out.ends_with("--")
+            && p.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        {
             out.pop();
+            out.push_str(p);
+        } else if out.chars().last().is_some_and(is_cjk_no_space_char)
+            || p.chars().next().is_some_and(is_cjk_no_space_char)
+        {
             out.push_str(p);
         } else {
             out.push(' ');
@@ -575,5 +691,28 @@ mod tests {
         let groups = group_ocr_regions_with_image(&regions, &img, &GroupingConfig::default());
         assert_eq!(groups.len(), 1, "dark bubble lines must merge into 1 group, got {:?}", groups);
         assert_eq!(groups[0].text, "I'VE COME TO RETURN THESE.");
+    }
+
+    #[test]
+    fn japanese_vertical_columns_merge_rtl_without_spaces() {
+        let regions = vec![
+            // Bubble on the RIGHT (should be bubble-001 in RTL mode), two vertical columns:
+            // right column = "お兄ちゃん", left column = "待って！"
+            mk("c1", "お兄ちゃん", 520, 100, 26, 130),
+            mk("c2", "待って！", 482, 105, 26, 120),
+            // Bubble on the LEFT (should be bubble-002 in RTL mode)
+            mk("c3", "どうしたの？", 160, 110, 26, 135),
+        ];
+        let cfg = GroupingConfig {
+            rtl_reading_order: true,
+            vertical_text_mode: true,
+            ..Default::default()
+        };
+        let groups = group_ocr_regions(&regions, &cfg);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].id, "bubble-001");
+        assert_eq!(groups[0].text, "お兄ちゃん待って！");
+        assert_eq!(groups[1].id, "bubble-002");
+        assert_eq!(groups[1].text, "どうしたの？");
     }
 }

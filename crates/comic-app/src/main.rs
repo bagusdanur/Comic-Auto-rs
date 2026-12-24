@@ -55,6 +55,9 @@ enum Commands {
         job_dir: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         no_logo: bool,
+        /// RAW source language: auto, en, ko, ja, zh
+        #[arg(long, default_value = "auto")]
+        lang: String,
     },
     /// Initialize or inspect the SQLite database
     Db {
@@ -64,6 +67,9 @@ enum Commands {
     /// Run ONNX OCR + dialogue grouping on an image and print JSON
     Ocr {
         image: PathBuf,
+        /// RAW source language: auto, en, ko, ja, zh
+        #[arg(long, default_value = "auto")]
+        lang: String,
     },
     /// Benchmark in-memory OCR, surface, cleaning, LaMa, typesetting, branding & WebP on an image
     Benchmark {
@@ -75,6 +81,9 @@ enum Commands {
         /// Optional path to write the final rendered PNG for visual inspection
         #[arg(long)]
         save_output: Option<PathBuf>,
+        /// RAW source language: auto, en, ko, ja, zh
+        #[arg(long, default_value = "auto")]
+        lang: String,
     },
 }
 
@@ -124,6 +133,7 @@ async fn main() -> Result<()> {
             min_y,
             job_dir,
             no_logo,
+            lang,
         } => {
             let runtime = PipelineRuntime::build(cfg)?;
             let meta_dir = job_dir.unwrap_or_else(|| {
@@ -134,6 +144,7 @@ async fn main() -> Result<()> {
                 runtime.cfg.root_dir.join("output").join(format!("{stem}-job"))
             });
             let mut ctx = ChapterContext::default();
+            let source_lang = comic_ocr::OcrLanguage::from_str_lossy(&lang);
             let (status, _, _) = runtime
                 .process_single_page(
                     &input,
@@ -148,6 +159,7 @@ async fn main() -> Result<()> {
                     chapter.as_deref(),
                     min_y,
                     !no_logo,
+                    source_lang,
                 )
                 .await?;
             println!("{}", serde_json::to_string_pretty(&status)?);
@@ -175,14 +187,27 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Ocr { image: image_path } => {
+        Commands::Ocr {
+            image: image_path,
+            lang,
+        } => {
             let runtime = PipelineRuntime::build(cfg)?;
             let loaded = image::open(&image_path)?.to_rgb8();
-            let ocr = runtime.ocr.recognize_page(&loaded)?;
-            let groups = comic_ocr::group_ocr_regions_with_image(&ocr.regions, &loaded, &Default::default());
+            let source_lang = comic_ocr::OcrLanguage::from_str_lossy(&lang);
+            let (ocr, _) = runtime.ocr.recognize_page_for_language(&loaded, source_lang)?;
+            let groups = comic_ocr::group_ocr_regions_with_image(
+                &ocr.regions,
+                &loaded,
+                &comic_ocr::GroupingConfig {
+                    rtl_reading_order: source_lang.is_rtl(),
+                    vertical_text_mode: source_lang.supports_vertical(),
+                    ..Default::default()
+                },
+            );
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
+                    "lang": source_lang.as_str(),
                     "ocr": ocr,
                     "groups": groups,
                 }))?
@@ -192,13 +217,16 @@ async fn main() -> Result<()> {
             image: image_path,
             translations,
             save_output,
+            lang,
         } => {
             let runtime = PipelineRuntime::build(cfg)?;
+            let source_lang = comic_ocr::OcrLanguage::from_str_lossy(&lang);
             run_benchmark(
                 &runtime,
                 image_path.as_deref(),
                 translations.as_deref(),
                 save_output.as_deref(),
+                source_lang,
             )?;
         }
     }
@@ -210,6 +238,7 @@ fn run_benchmark(
     path: Option<&std::path::Path>,
     translations_path: Option<&std::path::Path>,
     save_output: Option<&std::path::Path>,
+    source_lang: comic_ocr::OcrLanguage,
 ) -> Result<()> {
     let mut d_ocr_ms = 0.0f64;
     let mut ocr_opt: Option<comic_core::OcrResult> = None;
@@ -218,7 +247,7 @@ fn run_benchmark(
         let loaded = image::open(p)?.to_rgb8();
         let t_ocr = Instant::now();
         let (ocr, nmask) = if runtime.ocr.models_present() {
-            let (o, m) = runtime.ocr.recognize_page_with_mask(&loaded)?;
+            let (o, m) = runtime.ocr.recognize_page_for_language(&loaded, source_lang)?;
             (Some(o), m)
         } else {
             (None, None)
@@ -226,7 +255,17 @@ fn run_benchmark(
         d_ocr_ms = t_ocr.elapsed().as_secs_f64() * 1000.0;
         let gs = ocr
             .as_ref()
-            .map(|r| comic_ocr::group_ocr_regions_with_image(&r.regions, &loaded, &Default::default()))
+            .map(|r| {
+                comic_ocr::group_ocr_regions_with_image(
+                    &r.regions,
+                    &loaded,
+                    &comic_ocr::GroupingConfig {
+                        rtl_reading_order: source_lang.is_rtl(),
+                        vertical_text_mode: source_lang.supports_vertical(),
+                        ..Default::default()
+                    },
+                )
+            })
             .unwrap_or_default();
         ocr_opt = ocr;
         neural_mask_opt = nmask;

@@ -406,12 +406,22 @@
 						</span>
 					</div>
 					<div class="flex items-center justify-between rounded-lg border border-white/[0.08] bg-[#0B0B0D] px-3 py-2.5 text-xs">
-						<span class="text-zinc-300">PP-OCR ONNX (Det + Rec)</span>
+						<span class="text-zinc-300">PP-OCRv5 Multi (EN/JP/ZH)</span>
 						<span class="inline-flex items-center gap-1 font-medium {status.models.ocrReady ? 'text-emerald-400' : 'text-rose-400'}">
 							{#if status.models.ocrReady}
 								<CheckCircle2 class="h-3.5 w-3.5" /> Siap
 							{:else}
 								<XCircle class="h-3.5 w-3.5" /> Tidak Ada
+							{/if}
+						</span>
+					</div>
+					<div class="flex items-center justify-between rounded-lg border border-white/[0.08] bg-[#0B0B0D] px-3 py-2.5 text-xs">
+						<span class="text-zinc-300">PP-OCRv5 Korean (Hangul)</span>
+						<span class="inline-flex items-center gap-1 font-medium {status.models.koOcrReady ? 'text-emerald-400' : 'text-amber-400'}">
+							{#if status.models.koOcrReady}
+								<CheckCircle2 class="h-3.5 w-3.5" /> Siap
+							{:else}
+								<XCircle class="h-3.5 w-3.5" /> Belum Ada
 							{/if}
 						</span>
 					</div>

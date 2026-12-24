@@ -19,7 +19,8 @@
 		FolderPlus,
 		Play,
 		Sparkles,
-		Layers
+		Layers,
+		Languages
 	} from 'lucide-svelte';
 	import StatusBadge from './StatusBadge.svelte';
 	import BookDownloaderPanel from './BookDownloaderPanel.svelte';
@@ -362,6 +363,48 @@
 		}
 	}
 
+	let savingRawLang = $state(false);
+
+	function rawLangBadge(lang?: string): string | null {
+		switch ((lang || 'auto').toLowerCase()) {
+			case 'ko':
+				return 'KR';
+			case 'ja':
+				return 'JP';
+			case 'zh':
+				return 'ZH';
+			case 'en':
+				return 'EN';
+			default:
+				return null;
+		}
+	}
+
+	async function updateBookRawLanguage(lang: string) {
+		if (!selectedComic || savingRawLang) return;
+		savingRawLang = true;
+		try {
+			await apiFetch(`/comics/${selectedComic.id}`, {
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ raw_language: lang })
+			});
+			const labels: Record<string, string> = {
+				auto: 'Auto (EN / ZH)',
+				en: 'English (EN)',
+				ko: 'Korea (KR · Hangul)',
+				ja: 'Jepang (JP · Vertikal RTL)',
+				zh: 'Cina (ZH · Hanzi)'
+			};
+			onNotify(`Bahasa RAW buku diubah ke ${labels[lang] || lang}.`);
+			await onRefresh();
+		} catch (err) {
+			onNotify(err instanceof Error ? err.message : 'Gagal mengubah bahasa RAW buku.', 'err');
+		} finally {
+			savingRawLang = false;
+		}
+	}
+
 	function coverUrl(comic: Comic): string {
 		return `/api/comics/${comic.id}/cover?v=${Math.floor(comic.updated_at || comic.created_at || 0)}`;
 	}
@@ -514,9 +557,16 @@
 
 						<!-- Top Row Badges -->
 						<div class="relative z-10 flex items-center justify-between gap-2 p-3">
-							<span class="rounded-md border border-white/15 bg-black/55 px-2 py-0.5 font-mono text-[10px] font-semibold tracking-wider text-zinc-200 uppercase backdrop-blur-md">
-								{comic.category || 'manhwa'}
-							</span>
+							<div class="flex items-center gap-1.5">
+								<span class="rounded-md border border-white/15 bg-black/55 px-2 py-0.5 font-mono text-[10px] font-semibold tracking-wider text-zinc-200 uppercase backdrop-blur-md">
+									{comic.category || 'manhwa'}
+								</span>
+								{#if rawLangBadge(comic.raw_language)}
+									<span class="rounded-md border border-amber-400/35 bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold tracking-wider text-amber-200 uppercase backdrop-blur-md">
+										{rawLangBadge(comic.raw_language)}
+									</span>
+								{/if}
+							</div>
 
 							{#if activeJobs.length > 0}
 								<span class="inline-flex items-center gap-1 rounded-md bg-sky-500/90 px-2 py-0.5 font-mono text-[10px] font-bold text-white shadow-sm">
@@ -657,6 +707,24 @@
 								{selectedComic.category || 'manhwa'}
 							</span>
 							<span class="font-mono text-[11px] text-zinc-500">/{selectedComic.slug}</span>
+
+							<label class="ml-auto inline-flex items-center gap-1.5 rounded-lg border border-white/[0.09] bg-[#0B0B0D] px-2.5 py-1 text-[11px] text-zinc-300">
+								<Languages class="h-3.5 w-3.5 text-amber-400" />
+								<span class="text-zinc-500">RAW:</span>
+								<select
+									aria-label="Bahasa RAW buku ini"
+									disabled={savingRawLang}
+									value={selectedComic.raw_language || 'auto'}
+									onchange={(e) => updateBookRawLanguage((e.currentTarget as HTMLSelectElement).value)}
+									class="cursor-pointer bg-transparent pr-1 font-semibold text-zinc-100 outline-none disabled:opacity-50"
+								>
+									<option class="bg-[#131317] text-zinc-100" value="auto">Auto (EN / ZH)</option>
+									<option class="bg-[#131317] text-zinc-100" value="en">English (EN)</option>
+									<option class="bg-[#131317] text-zinc-100" value="ko">Korea (KR · Hangul)</option>
+									<option class="bg-[#131317] text-zinc-100" value="ja">Jepang (JP · Vertikal RTL)</option>
+									<option class="bg-[#131317] text-zinc-100" value="zh">Cina (ZH · Hanzi)</option>
+								</select>
+							</label>
 						</div>
 
 						{#if renamingBook}

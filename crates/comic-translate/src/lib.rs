@@ -5,7 +5,8 @@ pub mod vision;
 
 pub use memory::{
     ChapterContext, ChapterMemoryNote, CharacterRelation, ComicMemory, build_translation_prompt,
-    build_translation_prompt_with_vision, is_valid_glossary_term, postprocess_indonesian,
+    build_translation_prompt_with_vision, build_translation_prompt_with_vision_and_lang,
+    is_valid_glossary_term, postprocess_indonesian,
 };
 pub use pronoun::{PronounPolicy, normalize_pronouns};
 pub use provider::{ChapterMemoryUpdate, ProviderKind, TranslationClient, TranslationRequestItem};

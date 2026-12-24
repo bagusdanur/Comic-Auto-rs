@@ -10,7 +10,8 @@ use ort::session::{Session, builder::GraphOptimizationLevel};
 use ort::value::Tensor;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -62,11 +63,55 @@ impl OcrDetectorMode {
     }
 }
 
+/// Source comic RAW language controlling OCR recognizer selection, vertical column handling,
+/// and reading order (`Auto` / `En` / `Ko` / `Ja` / `Zh`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OcrLanguage {
+    #[default]
+    Auto,
+    En,
+    Ko,
+    Ja,
+    Zh,
+}
+
+impl OcrLanguage {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "en" | "eng" | "english" => Self::En,
+            "ko" | "kr" | "kor" | "korean" | "korea" => Self::Ko,
+            "ja" | "jp" | "jpn" | "japanese" | "jepang" => Self::Ja,
+            "zh" | "cn" | "chs" | "cht" | "chinese" | "china" | "cina" | "mandarin" => Self::Zh,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::En => "en",
+            Self::Ko => "ko",
+            Self::Ja => "ja",
+            Self::Zh => "zh",
+        }
+    }
+
+    pub fn is_rtl(&self) -> bool {
+        matches!(self, Self::Ja)
+    }
+
+    pub fn supports_vertical(&self) -> bool {
+        matches!(self, Self::Ja | Self::Zh)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OcrEngineConfig {
     pub det_model_path: PathBuf,
     pub rec_model_path: PathBuf,
     pub dict_path: PathBuf,
+    pub ko_rec_model_path: Option<PathBuf>,
+    pub ko_dict_path: Option<PathBuf>,
     pub cls_model_path: Option<PathBuf>,
     pub ctd_model_path: Option<PathBuf>,
     pub detector_mode: OcrDetectorMode,
@@ -90,6 +135,8 @@ impl Default for OcrEngineConfig {
             det_model_path: PathBuf::from("models/ocr/det.onnx"),
             rec_model_path: PathBuf::from("models/ocr/rec.onnx"),
             dict_path: PathBuf::from("models/ocr/dict.txt"),
+            ko_rec_model_path: Some(PathBuf::from("models/ocr/ko/rec.onnx")),
+            ko_dict_path: Some(PathBuf::from("models/ocr/ko/dict.txt")),
             cls_model_path: None,
             ctd_model_path: None,
             detector_mode: OcrDetectorMode::Auto,
@@ -114,12 +161,14 @@ struct LoadedModels {
     ctd: Option<Session>,
     rec: Session,
     dict: Vec<String>,
+    ko_rec: Option<(Session, Vec<String>)>,
     last_used: Instant,
 }
 
 /// Lazy-loading, idle-unloading ONNX Runtime OCR engine.
 /// Supports Hybrid (PP-OCR DBNet lines + CTD-INT8 blocks & artwork pixel mask),
-/// standalone Comic Text Detector, and fast pure PP-OCR DBNet, paired with PP-OCR Rec.
+/// standalone Comic Text Detector, and fast pure PP-OCR DBNet, paired with PP-OCRv5 CJK/EN
+/// and optional Korean Hangul (`models/ocr/ko/rec.onnx`) recognition models.
 pub struct OcrEngine {
     cfg: OcrEngineConfig,
     detector_mode: AtomicU8,
@@ -151,21 +200,35 @@ impl OcrEngine {
             .is_some_and(|p| p.is_file())
     }
 
+    pub fn ko_model_present(&self) -> bool {
+        self.cfg
+            .ko_rec_model_path
+            .as_ref()
+            .is_some_and(|p| p.is_file())
+            && self
+                .cfg
+                .ko_dict_path
+                .as_ref()
+                .is_some_and(|p| p.is_file())
+    }
+
     pub fn models_present(&self) -> bool {
         (self.cfg.det_model_path.is_file() || self.ctd_model_present())
             && self.cfg.rec_model_path.is_file()
             && self.cfg.dict_path.is_file()
     }
 
-    /// Resolve effective `(need_det, need_ctd)` for the current runtime mode.
-    fn resolve_active_detectors(&self) -> (bool, bool) {
+    /// Resolve effective `(need_det, need_ctd)` for the current runtime mode and source language.
+    fn resolve_active_detectors(&self, lang: OcrLanguage) -> (bool, bool) {
         let has_ctd = self.ctd_model_present();
         let has_det = self.cfg.det_model_path.is_file();
         match self.detector_mode() {
-            // Auto prioritizes fast CPU throughput (PP-OCR DBNet ~2-7s/strip) when det.onnx exists,
-            // while Hybrid (PP-OCR + CTD-INT8) and standalone CTD remain 1-click selectable in Settings.
+            // For Japanese Manga, Auto enables Hybrid (PP-OCR + CTD-INT8) when CTD is present
+            // so vertical manga speech bubbles & furigana get CTD's manga-trained block grouping.
             OcrDetectorMode::Auto => {
-                if has_det {
+                if lang == OcrLanguage::Ja && has_ctd && has_det {
+                    (true, true)
+                } else if has_det {
                     (true, false)
                 } else {
                     (false, has_ctd)
@@ -209,65 +272,97 @@ impl OcrEngine {
         *self.models.lock() = None;
     }
 
+    fn load_rec_and_dict(
+        env: &ort::environment::Environment,
+        rec_path: &Path,
+        dict_path: &Path,
+        intra_threads: usize,
+        label: &str,
+    ) -> Result<(Session, Vec<String>)> {
+        if !rec_path.is_file() {
+            return Err(anyhow!(
+                "OCR {label} rec ONNX model missing at {}",
+                rec_path.display()
+            ));
+        }
+        if !dict_path.is_file() {
+            return Err(anyhow!(
+                "OCR {label} character dictionary missing at {}",
+                dict_path.display()
+            ));
+        }
+        info!(
+            rec = %rec_path.display(),
+            threads = intra_threads,
+            lang = label,
+            "Loading ONNX OCR recognition session"
+        );
+        let rec = Session::builder(env)
+            .map_err(|e| anyhow!("{e}"))?
+            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .map_err(|e| anyhow!("{e}"))?
+            .with_intra_threads(intra_threads)
+            .map_err(|e| anyhow!("{e}"))?
+            .commit_from_file(rec_path)
+            .map_err(|e| anyhow!("failed to load {label} rec model {}: {e}", rec_path.display()))?;
+
+        let dict_raw = std::fs::read_to_string(dict_path)
+            .with_context(|| format!("failed to read dict {}", dict_path.display()))?;
+        let mut dict = vec![String::new()]; // index 0 = CTC blank
+        for line in dict_raw.lines() {
+            dict.push(line.trim_end_matches('\r').to_string());
+        }
+        // PP-OCR models append space at the end of dictionary
+        dict.push(" ".to_string());
+        Ok((rec, dict))
+    }
+
     fn ensure_loaded<'a>(
         cfg: &OcrEngineConfig,
         need_det: bool,
         need_ctd: bool,
+        need_ko: bool,
         slot: &'a mut Option<LoadedModels>,
     ) -> Result<&'a mut LoadedModels> {
+        let env = comic_core::shared_ort_env()?;
         if slot.is_none() {
-            if !cfg.rec_model_path.is_file() {
-                return Err(anyhow!(
-                    "OCR rec ONNX model missing at {}",
-                    cfg.rec_model_path.display()
-                ));
-            }
-            if !cfg.dict_path.is_file() {
-                return Err(anyhow!(
-                    "OCR character dictionary missing at {}",
-                    cfg.dict_path.display()
-                ));
-            }
-            info!(
-                rec = %cfg.rec_model_path.display(),
-                threads = cfg.intra_threads,
-                "Loading ONNX OCR recognition session"
-            );
-            let env = comic_core::shared_ort_env()?;
-            let rec = Session::builder(&env)
-                .map_err(|e| anyhow!("{e}"))?
-                .with_optimization_level(GraphOptimizationLevel::Level3)
-                .map_err(|e| anyhow!("{e}"))?
-                .with_intra_threads(cfg.intra_threads)
-                .map_err(|e| anyhow!("{e}"))?
-                .commit_from_file(&cfg.rec_model_path)
-                .map_err(|e| {
-                    anyhow!(
-                        "failed to load rec model {}: {e}",
-                        cfg.rec_model_path.display()
-                    )
-                })?;
-
-            let dict_raw = std::fs::read_to_string(&cfg.dict_path)
-                .with_context(|| format!("failed to read dict {}", cfg.dict_path.display()))?;
-            let mut dict = vec![String::new()]; // index 0 = CTC blank
-            for line in dict_raw.lines() {
-                dict.push(line.trim_end_matches('\r').to_string());
-            }
-            // PP-OCR models append space at the end of dictionary
-            dict.push(" ".to_string());
-
+            let (rec, dict) = Self::load_rec_and_dict(
+                &env,
+                &cfg.rec_model_path,
+                &cfg.dict_path,
+                cfg.intra_threads,
+                "default",
+            )?;
             *slot = Some(LoadedModels {
                 det: None,
                 ctd: None,
                 rec,
                 dict,
+                ko_rec: None,
                 last_used: Instant::now(),
             });
         }
 
         let loaded = slot.as_mut().unwrap();
-        let env = comic_core::shared_ort_env()?;
+
+        if need_ko && loaded.ko_rec.is_none() {
+            if let (Some(ko_rec_path), Some(ko_dict_path)) =
+                (cfg.ko_rec_model_path.as_ref(), cfg.ko_dict_path.as_ref())
+            {
+                if ko_rec_path.is_file() && ko_dict_path.is_file() {
+                    match Self::load_rec_and_dict(
+                        &env,
+                        ko_rec_path,
+                        ko_dict_path,
+                        cfg.intra_threads,
+                        "korean",
+                    ) {
+                        Ok(pair) => loaded.ko_rec = Some(pair),
+                        Err(err) => warn!(error = %err, "Failed to load Korean OCR rec model, falling back to default"),
+                    }
+                }
+            }
+        }
 
         if need_ctd && loaded.ctd.is_none() {
             if let Some(ref ctd_path) = cfg.ctd_model_path {
@@ -347,15 +442,30 @@ impl OcrEngine {
     /// Run full-page tiled OCR on an in-memory RGB image, also returning the full-page
     /// neural pixel-level text segmentation mask when Comic Text Detector ONNX is active.
     pub fn recognize_page_with_mask(&self, img: &RgbImage) -> Result<(OcrResult, Option<GrayImage>)> {
+        self.recognize_page_for_language(img, OcrLanguage::Auto)
+    }
+
+    /// Run full-page tiled OCR tuned for `lang` (`Auto` / `En` / `Ko` / `Ja` / `Zh`):
+    /// - `Ko` uses `models/ocr/ko/rec.onnx` + Hangul dictionary when installed.
+    /// - `Ja` auto-enables Hybrid CTD block grouping and rotates vertical column crops.
+    /// - `Zh` handles both horizontal and vertical column crops with PP-OCRv5 Hanzi dict.
+    pub fn recognize_page_for_language(
+        &self,
+        img: &RgbImage,
+        lang: OcrLanguage,
+    ) -> Result<(OcrResult, Option<GrayImage>)> {
         let started = Instant::now();
         let (width, height) = img.dimensions();
         let mode = self.detector_mode();
-        let (need_det, need_ctd) = self.resolve_active_detectors();
+        let (need_det, need_ctd) = self.resolve_active_detectors(lang);
+        let need_ko = lang == OcrLanguage::Ko && self.ko_model_present();
 
         let mut guard = self.models.lock();
-        let loaded = Self::ensure_loaded(&self.cfg, need_det, need_ctd, &mut guard)?;
+        let loaded = Self::ensure_loaded(&self.cfg, need_det, need_ctd, need_ko, &mut guard)?;
         let active_ctd = need_ctd && loaded.ctd.is_some();
         let active_hybrid = active_ctd && loaded.det.is_some() && mode != OcrDetectorMode::Ctd;
+        let use_ko_rec = need_ko && loaded.ko_rec.is_some();
+        let allow_vertical = lang.supports_vertical();
 
         let ranges = tile_ranges(height, self.cfg.tile_height, self.cfg.tile_overlap);
 
@@ -373,8 +483,8 @@ impl OcrEngine {
             let tile = imageops::crop_imm(img, 0, top, width, tile_h).to_image();
 
             let boxes = if active_hybrid {
-                // Hybrid: fast PP-OCR DBNet finds crisp English lines & scanlator credit pills first.
-                // Only run CTD-INT8 on tiles that actually contain text (skips blank/art-only tiles!).
+                // Hybrid: fast PP-OCR DBNet finds crisp lines first; run CTD-INT8 on tiles with text
+                // (or always on Japanese manga pages so CTD recovers vertical speech bubbles!).
                 let det_sess = loaded.det.as_mut().unwrap();
                 let mut det_boxes = detect_boxes_dbnet(
                     det_sess,
@@ -384,7 +494,7 @@ impl OcrEngine {
                     self.cfg.det_box_thresh,
                     self.cfg.det_unclip_ratio,
                 )?;
-                if !det_boxes.is_empty() {
+                if !det_boxes.is_empty() || lang == OcrLanguage::Ja {
                     let ctd_sess = loaded.ctd.as_mut().unwrap();
                     let out = detect_tile_ctd(ctd_sess, &tile, &self.cfg.ctd_cfg)?;
                     debug!(
@@ -400,7 +510,12 @@ impl OcrEngine {
                             all_blocks.push(gb);
                         }
                         // Recover compact stylized comic text blocks that PP-OCR DBNet missed
-                        if b.width >= 16 && b.height >= 12 && b.height <= 96 {
+                        let recoverable = if lang == OcrLanguage::Ja {
+                            b.width >= 14 && b.height >= 14 && b.width <= 120 && b.height <= 420
+                        } else {
+                            b.width >= 16 && b.height >= 12 && b.height <= 96
+                        };
+                        if recoverable {
                             let covered = det_boxes
                                 .iter()
                                 .any(|l| b.containment(l) >= 0.25 || b.iou(l) >= 0.15);
@@ -461,6 +576,13 @@ impl OcrEngine {
                 det_boxes
             };
 
+            let (rec_sess, rec_dict): (&mut Session, &[String]) = if use_ko_rec {
+                let (s, d) = loaded.ko_rec.as_mut().unwrap();
+                (s, d.as_slice())
+            } else {
+                (&mut loaded.rec, loaded.dict.as_slice())
+            };
+
             for local_box in boxes {
                 let global_box = BBox::new(
                     local_box.x,
@@ -482,12 +604,13 @@ impl OcrEngine {
                 )
                 .to_image();
 
-                let (mut text, mut conf) = recognize_crop(
-                    &mut loaded.rec,
-                    &loaded.dict,
+                let (mut text, mut conf) = recognize_crop_smart(
+                    rec_sess,
+                    rec_dict,
                     &crop,
                     self.cfg.rec_img_height,
                     self.cfg.rec_max_width,
+                    allow_vertical,
                 )?;
 
                 // Low-confidence tight-crop retry (mirrors `translate_test.py`)
@@ -502,12 +625,13 @@ impl OcrEngine {
                             tight_box.height as u32,
                         )
                         .to_image();
-                        if let Ok((retry_text, retry_conf)) = recognize_crop(
-                            &mut loaded.rec,
-                            &loaded.dict,
+                        if let Ok((retry_text, retry_conf)) = recognize_crop_smart(
+                            rec_sess,
+                            rec_dict,
                             &tight_crop,
                             self.cfg.rec_img_height,
                             self.cfg.rec_max_width,
+                            allow_vertical,
                         ) {
                             let old_letters =
                                 text.chars().filter(|c| c.is_alphanumeric()).count();
@@ -560,6 +684,20 @@ impl OcrEngine {
 
         let snap = SystemSnapshot::capture();
         let seconds = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+        let base_backend = if active_hybrid {
+            "onnx-hybrid-ppocr-ctd-rust"
+        } else if active_ctd {
+            "onnx-ctd-ppocr-rust"
+        } else {
+            "onnx-ppocr-rust"
+        };
+        let backend = if use_ko_rec {
+            format!("{base_backend}-ko")
+        } else if lang != OcrLanguage::Auto {
+            format!("{base_backend}-{}", lang.as_str())
+        } else {
+            base_backend.to_string()
+        };
 
         let res = OcrResult {
             width,
@@ -567,13 +705,7 @@ impl OcrEngine {
             region_count: deduped.len(),
             seconds,
             peak_rss_mb: (snap.process_rss_mb * 10.0).round() / 10.0,
-            backend: if active_hybrid {
-                "onnx-hybrid-ppocr-ctd-rust".to_string()
-            } else if active_ctd {
-                "onnx-ctd-ppocr-rust".to_string()
-            } else {
-                "onnx-ppocr-rust".to_string()
-            },
+            backend,
             regions: deduped,
             text_blocks,
         };
@@ -751,6 +883,36 @@ fn detect_boxes_dbnet(
     }
 
     Ok(boxes)
+}
+
+/// Orientation-aware wrapper around `recognize_crop`:
+/// When `allow_vertical` is true (`Ja` / `Zh`) and the crop is a tall vertical text column
+/// (`height > width * 1.45`), rotates 90° counterclockwise (`rotate270`, matching PaddleOCR's
+/// vertical recognition convention) and falls back/compares with unrotated if confidence is low.
+fn recognize_crop_smart(
+    session: &mut Session,
+    dict: &[String],
+    crop: &RgbImage,
+    target_h: u32,
+    max_w: u32,
+    allow_vertical: bool,
+) -> Result<(String, f32)> {
+    let (cw, ch) = crop.dimensions();
+    if allow_vertical && cw > 0 && (ch as f32) > (cw as f32 * 1.45) {
+        let rotated = imageops::rotate270(crop);
+        let (rot_text, rot_conf) = recognize_crop(session, dict, &rotated, target_h, max_w)?;
+        if rot_conf >= 0.72 && !rot_text.trim().is_empty() {
+            return Ok((rot_text, rot_conf));
+        }
+        let (raw_text, raw_conf) = recognize_crop(session, dict, crop, target_h, max_w)?;
+        let rot_n = rot_text.chars().filter(|c| c.is_alphanumeric()).count();
+        let raw_n = raw_text.chars().filter(|c| c.is_alphanumeric()).count();
+        if retry_better(raw_n, raw_conf, rot_n, rot_conf) {
+            return Ok((raw_text, raw_conf));
+        }
+        return Ok((rot_text, rot_conf));
+    }
+    recognize_crop(session, dict, crop, target_h, max_w)
 }
 
 /// Run CRNN / SVTR text recognition on a cropped text line image.

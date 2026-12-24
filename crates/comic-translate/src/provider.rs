@@ -1,6 +1,6 @@
 use crate::memory::{
     ChapterContext, CharacterRelation, ComicMemory, INDONESIAN_SYSTEM_RULES,
-    build_translation_prompt_with_vision, postprocess_indonesian,
+    postprocess_indonesian,
 };
 use crate::vision::{
     DEFAULT_VISION_MODEL, build_kinship_scene_crops, find_kinship_group_indices,
@@ -215,6 +215,35 @@ impl TranslationClient {
         chapter_label: Option<&str>,
         vision_hints: Option<&HashMap<String, String>>,
     ) -> Result<TranslationResult> {
+        self.translate_groups_with_vision_and_lang(
+            groups,
+            provider,
+            model_override,
+            fallback_models_override,
+            glossary,
+            memory,
+            chapter_context,
+            chapter_label,
+            vision_hints,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn translate_groups_with_vision_and_lang(
+        &self,
+        groups: &mut [DialogueGroup],
+        provider: ProviderKind,
+        model_override: Option<&str>,
+        fallback_models_override: Option<&[String]>,
+        glossary: &HashMap<String, String>,
+        memory: &ComicMemory,
+        chapter_context: &mut ChapterContext,
+        chapter_label: Option<&str>,
+        vision_hints: Option<&HashMap<String, String>>,
+        source_language: Option<&str>,
+    ) -> Result<TranslationResult> {
         let started = Instant::now();
         let translatable: Vec<(usize, String, String)> = groups
             .iter()
@@ -248,13 +277,14 @@ impl TranslationClient {
                 .iter()
                 .map(|(_, id, text)| (id.clone(), text.clone()))
                 .collect();
-            let prompt = build_translation_prompt_with_vision(
+            let prompt = crate::memory::build_translation_prompt_with_vision_and_lang(
                 &items,
                 glossary,
                 memory,
                 chapter_context,
                 chapter_label,
                 vision_hints,
+                source_language,
             );
             let (translated_map, model_used) = self
                 .request_with_fallback(

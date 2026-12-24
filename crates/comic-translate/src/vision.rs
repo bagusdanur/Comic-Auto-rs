@@ -19,7 +19,7 @@ pub fn has_kinship_trigger(text: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(?:brothers?|sisters?|bros?|sis|siblings?|hyung|oppa|noona|unnie|unni|orabeoni|dongsaeng|onii(?:-?(?:san|chan|sama))?|onee(?:-?(?:san|chan|sama))?|aniki|otouto|imouto|gege|jiejie|didi|meimei|kakak|adik|sunbae|hoobae|senpai|kouhai)\b",
+            r"(?i)(?:\b(?:brothers?|sisters?|bros?|sis|siblings?|hyung|oppa|noona|unnie|unni|orabeoni|dongsaeng|onii(?:-?(?:san|chan|sama))?|onee(?:-?(?:san|chan|sama))?|aniki|otouto|imouto|gege|jiejie|didi|meimei|kakak|adik|sunbae|hoobae|senpai|kouhai)\b|형님|형아|오빠|누나|누님|언니|동생|선배|후배|어머니|아버지|형(?:[\s,!?.]|$)|お兄|兄貴|兄さん|兄ちゃん|お姉|姉貴|姉さん|姉ちゃん|先輩|後輩|弟|妹|哥哥|大哥|姐姐|大姐|弟弟|妹妹|师兄|师姐|师弟|师妹|師兄|師姐|前辈|后辈)",
         )
         .unwrap()
     });
