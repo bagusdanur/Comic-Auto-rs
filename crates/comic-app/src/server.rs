@@ -1415,22 +1415,53 @@ fn collect_merged_chapter_images(
         }
     }
 
+    let mut jobs_with_images: Vec<(String, Value, Vec<ImageRow>)> = Vec::new();
+    for (jid, opts, _) in matching_jobs {
+        let imgs = rt.db.list_images_for_job(&jid)?;
+        if !imgs.is_empty() {
+            jobs_with_images.push((jid, opts, imgs));
+        }
+    }
+
+    // If the latest completed job is a full-chapter re-run (`joined` mode or >= 8 rendered/input
+    // pages), treat it as the authoritative chapter instead of concatenating older runs whose
+    // filenames differ (e.g. `001.jpg` / `split_000.webp` vs `joined-001.png`).
+    // Legacy small split batches (<= 7 pages per job, e.g. 4-page chunks) still merge together.
+    let selected_jobs: Vec<(String, Value, Vec<ImageRow>)> = if let Some(last) = jobs_with_images.last() {
+        let is_joined = last
+            .1
+            .get("raw_input_mode")
+            .and_then(|v| v.as_str())
+            .is_some_and(|m| m.eq_ignore_ascii_case("joined"))
+            || last.2.iter().all(|im| im.filename.starts_with("joined-"));
+        let input_count = last
+            .1
+            .get("input_files")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        if is_joined || last.2.len() >= 8 || input_count >= 8 {
+            vec![jobs_with_images.pop().unwrap()]
+        } else {
+            jobs_with_images
+        }
+    } else {
+        Vec::new()
+    };
+
     let mut display_title = title_slug_raw.to_string();
     let mut display_ch = chapter_raw.to_string();
     let mut job_ids = Vec::new();
     // Deduplicate by canonical page key; iterating created_at ASC means newer re-runs overwrite older ones
     let mut dedup: HashMap<String, ImageRow> = HashMap::new();
 
-    for (jid, opts, _) in matching_jobs {
+    for (jid, opts, imgs) in selected_jobs {
         display_title = extract_job_title(&opts);
         display_ch = extract_job_chapter(&opts);
-        let imgs = rt.db.list_images_for_job(&jid)?;
-        if !imgs.is_empty() {
-            job_ids.push(jid);
-            for img in imgs {
-                let key = canonical_page_key(&img.filename);
-                dedup.insert(key, img);
-            }
+        job_ids.push(jid);
+        for img in imgs {
+            let key = canonical_page_key(&img.filename);
+            dedup.insert(key, img);
         }
     }
 
