@@ -7,7 +7,25 @@ use std::path::{Path, PathBuf};
 use zip::write::SimpleFileOptions;
 
 /// Maximum height per WebP image (WebP format hard limit is 16383 px).
-const MAX_WEBP_SLICE_HEIGHT: u32 = 16200;
+const MAX_WEBP_SLICE_HEIGHT: u32 = 16380;
+
+/// Compute balanced vertical slice heights `(y, slice_h)` so tall strips exceeding WebP's
+/// 16383px limit never leave a tiny blank orphan sliver (e.g. 16200 + 42px).
+fn balanced_webp_slices(height: u32) -> Vec<(u32, u32)> {
+    if height <= MAX_WEBP_SLICE_HEIGHT {
+        return vec![(0, height)];
+    }
+    let parts = height.div_ceil(MAX_WEBP_SLICE_HEIGHT).max(2);
+    let chunk = height.div_ceil(parts);
+    let mut out = Vec::with_capacity(parts as usize);
+    let mut y = 0u32;
+    while y < height {
+        let slice_h = chunk.min(height - y);
+        out.push((y, slice_h));
+        y += slice_h;
+    }
+    out
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PageCrop {
@@ -104,7 +122,7 @@ pub fn encode_webp_bytes(img: &RgbImage, quality: f32) -> Result<Vec<u8>> {
     Ok(mem.to_vec())
 }
 
-/// Export a single page download (`.webp` if <= 15000px tall, otherwise `.zip` of WebP slices).
+/// Export a single page download (`.webp` if <= 16380px tall, otherwise `.zip` of balanced WebP slices).
 /// Replaces `review_render.py page`.
 pub fn export_single_page_download(
     source: &Path,
@@ -133,16 +151,11 @@ pub fn export_single_page_download(
     let file = std::fs::File::create(&zip_path)?;
     let mut zip = zip::ZipWriter::new(file);
     let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    let mut y = 0u32;
-    let mut part = 1u32;
-    while y < h {
-        let slice_h = MAX_WEBP_SLICE_HEIGHT.min(h - y);
+    for (idx, (y, slice_h)) in balanced_webp_slices(h).into_iter().enumerate() {
         let slice = imageops::crop_imm(&cropped, 0, y, w, slice_h).to_image();
         let bytes = encode_webp_bytes(&slice, 92.0)?;
-        zip.start_file(format!("{stem}_part{part:02}.webp"), opts)?;
+        zip.start_file(format!("{stem}_part{:02}.webp", idx + 1), opts)?;
         zip.write_all(&bytes)?;
-        y += slice_h;
-        part += 1;
     }
     zip.finish()?;
     Ok(zip_path)
@@ -189,17 +202,12 @@ pub fn build_chapter_webp_archive(
             zip.write_all(&bytes)?;
             entry_count += 1;
         } else {
-            let mut y = 0u32;
-            let mut part = 1u32;
-            while y < h {
-                let slice_h = MAX_WEBP_SLICE_HEIGHT.min(h - y);
+            for (pidx, (y, slice_h)) in balanced_webp_slices(h).into_iter().enumerate() {
                 let slice = imageops::crop_imm(&cropped, 0, y, w, slice_h).to_image();
                 let bytes = encode_webp_bytes(&slice, 92.0)?;
-                zip.start_file(format!("{:03}_part{:02}.webp", idx + 1, part), opts)?;
+                zip.start_file(format!("{:03}_part{:02}.webp", idx + 1, pidx + 1), opts)?;
                 zip.write_all(&bytes)?;
                 entry_count += 1;
-                y += slice_h;
-                part += 1;
             }
         }
     }

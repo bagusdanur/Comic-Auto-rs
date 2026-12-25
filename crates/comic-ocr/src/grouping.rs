@@ -33,7 +33,7 @@ fn promo_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:luacomic\.(?:org|net|com)|rinkocomics|rinko\s*comics?|ken\s*comics?|ken\s*scans?|luster\s*scans?|asura\s*scans?|thunder\s*scans?|en-thunderscans|vortex\s*scans?|ecomix\.com|read\s+(?:only\s+)?at|read\s+this\s+ser[il]es|read\s+the\s+chapter\s+on|support\s+us|your\s+support\s+means|reader\s+that\s+does\s+not\s+support|website\s*has\s*been\s*detected|continuing\s+to\s+publish|quality\s+and\s+translation|discor[do]\.gg/|patreon\.com|\.org\b|\.com\b|\.net\b|^\s*(?:a?\s*warning!?|reach\s+out!?|rinko|rinkc|inko|rink)\s*$)",
+            r"(?i)(?:luacomic\.(?:org|net|com)|rinkocomics|rinko\s*comics?|ken\s*comics?|ken\s*scans?|luster\s*scans?|asura\s*scans?|thunder\s*scans?|en-thunderscans|vortex\s*scans?|mist\s*scans?|ecomix\.com|staff\s+worked\s+on\s+this\s+chapter|worked\s+on\s+this\s+chapter|read\s+(?:only\s+)?at|read\s+this\s+ser[il]es|read\s+the\s+chapter\s+on|support\s+us|your\s+support\s+means|reader\s+that\s+does\s+not\s+support|website\s*has\s*been\s*detected|continuing\s+to\s+publish|quality\s+and\s+translation|discor[do]\.gg/|dsc\.gg/|patreon\.com|\.org\b|\.com\b|\.net\b|^\s*(?:a?\s*warning!?|reach\s+out!?|rinko|rinkc|inko|rink)\s*$)",
         )
         .unwrap()
     })
@@ -368,13 +368,52 @@ fn should_merge_lines_with_image(a: &BBox, b: &BBox, img: Option<&RgbImage>) -> 
         return true;
     }
 
+    let bg_a = sample_box_bg_stats(im, *a);
+    let bg_b = sample_box_bg_stats(im, *b);
+
+    // Reject merging a pure white speech-bubble interior with a dark/colored exterior surface
+    // (e.g. dojo signboard next to speech bubble in B5, or blue phone sender label next to white chat bubble in A4).
+    let a_white = bg_a.0 >= 232.0 && bg_a.1 <= 18.0;
+    let b_white = bg_b.0 >= 232.0 && bg_b.1 <= 18.0;
+    let a_colored_or_dark = bg_a.0 <= 205.0 || bg_a.1 >= 34.0;
+    let b_colored_or_dark = bg_b.0 <= 205.0 || bg_b.1 >= 34.0;
+    if (a_white && b_colored_or_dark) || (b_white && a_colored_or_dark) {
+        return false;
+    }
+
+    // Check horizontally separated boxes (same row) for a dark vertical bubble/panel outline between them
+    let (left, right) = if a.x <= b.x { (a, b) } else { (b, a) };
+    let gap_x1 = left.right().clamp(0, w as i32) as u32;
+    let gap_x2 = right.x.clamp(0, w as i32) as u32;
+    if gap_x2 >= gap_x1 + 2 {
+        let sy1 = left.y.max(right.y).clamp(0, h as i32 - 1) as u32;
+        let sy2 = left.bottom().min(right.bottom()).clamp(0, h as i32) as u32;
+        if sy2 > sy1 + 8 {
+            let span = (sy2 - sy1) as usize;
+            let both_dark_bubble = bg_a.0 <= 90.0 && bg_b.0 <= 90.0;
+            if !both_dark_bubble {
+                for x in gap_x1..gap_x2 {
+                    let mut dark = 0usize;
+                    for y in sy1..sy2 {
+                        let p = im.get_pixel(x, y);
+                        let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                        if luma <= 78.0 {
+                            dark += 1;
+                        }
+                    }
+                    if dark * 100 >= span * 65 {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
     // Check vertically separated boxes for a panel/bubble barrier between them
     let (top, bot) = if a.y <= b.y { (a, b) } else { (b, a) };
     let gap_y1 = top.bottom().clamp(0, h as i32) as u32;
     let gap_y2 = bot.y.clamp(0, h as i32) as u32;
     if gap_y2 >= gap_y1 + 4 {
-        let bg_a = sample_box_bg_stats(im, *top);
-        let bg_b = sample_box_bg_stats(im, *bot);
         let both_dark_bubble = bg_a.0 <= 90.0 && bg_b.0 <= 90.0;
 
         let ov_x1 = top.x.max(bot.x).clamp(0, w as i32 - 1) as u32;
@@ -418,17 +457,6 @@ fn should_merge_lines_with_image(a: &BBox, b: &BBox, img: Option<&RgbImage>) -> 
                         return false;
                     }
                 }
-            }
-        }
-
-        // Also reject merging a pure white bubble interior with a colored/dark panel exterior
-        if gap_y2 >= gap_y1 + 10 {
-            let a_white = bg_a.0 >= 232.0 && bg_a.1 <= 18.0;
-            let b_white = bg_b.0 >= 232.0 && bg_b.1 <= 18.0;
-            let a_colored_or_dark = bg_a.0 <= 208.0 || bg_a.1 >= 38.0;
-            let b_colored_or_dark = bg_b.0 <= 208.0 || bg_b.1 >= 38.0;
-            if (a_white && b_colored_or_dark) || (b_white && a_colored_or_dark) {
-                return false;
             }
         }
     }

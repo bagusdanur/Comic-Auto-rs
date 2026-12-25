@@ -726,13 +726,25 @@ impl PipelineRuntime {
             );
         }
 
-        // Optional lossless joining (`raw_input_mode = "joined"`)
+        // Optional lossless joining (`raw_input_mode = "joined"`), PLUS automatic lossless joining
+        // for short-sliced webtoon chapters (e.g. Naver's 78 slices of 690x1600) so dialogue boxes
+        // crossing slice seams never get cut in half (`A3`) and processing runs ~2x faster!
         let raw_mode = job
             .options
             .get("raw_input_mode")
             .and_then(|v| v.as_str())
             .unwrap_or("original");
-        if raw_mode == "joined" && source_pages.len() > 1 {
+        let auto_join = raw_mode != "no_join"
+            && raw_mode != "strict_original"
+            && should_auto_join_short_slices(&source_pages);
+        if (raw_mode == "joined" || auto_join) && source_pages.len() > 1 {
+            if auto_join && raw_mode != "joined" {
+                info!(
+                    job_id = %job.id,
+                    slices = source_pages.len(),
+                    "Auto-joining short uniform-width webtoon slices at clean gutters to prevent seam cuts"
+                );
+            }
             self.db.update_job_progress(&job.id, "JOINING", 0.03)?;
             source_pages =
                 prepare_joined_inputs(&source_pages, &job_root.join("prepared-joined-v1"), 15000, 4000)?;
@@ -868,9 +880,9 @@ impl PipelineRuntime {
                 }));
             }
 
-            // Erase 100% of raw scanlator pills on every strip, but stamp Ryukomik's mid-page
-            // watermark only on a sparse cadence (strips 1, 4, 7, 10...) to avoid logo spam.
-            let stamp_logo = page_num == 1 || page_num % 3 == 1;
+            // Erase 100% of raw scanlator pills/banners on every strip, but stamp Ryukomik's corner
+            // logo ONLY on the final strip of the chapter so middle slices stay clean (`A7`).
+            let stamp_logo = page_num == total_pages;
 
             // 3. Run sequential LLM translation for page N (overlaps with page N-1 CPU render!)
             let translated_res = self
@@ -1241,9 +1253,69 @@ fn count_trailing_promo_pages_to_drop(dims: &[Option<(u32, u32)>]) -> usize {
     drop_n
 }
 
+/// Returns `true` when an uploaded chapter consists of many uniform-width short vertical slices
+/// (e.g. Naver/Kakao 690x1600 × 78 slices) where processing per-slice would cut dialogue boxes
+/// across horizontal seams (`A3`). Never triggers on standard 8–15 long webtoon strips or manga pages.
+fn should_auto_join_short_slices(pages: &[PathBuf]) -> bool {
+    if pages.len() < 16 {
+        return false;
+    }
+    let dims: Vec<Option<(u32, u32)>> = pages
+        .iter()
+        .map(|p| image::image_dimensions(p).ok())
+        .collect();
+    should_auto_join_dims(&dims)
+}
+
+fn should_auto_join_dims(dims: &[Option<(u32, u32)>]) -> bool {
+    if dims.len() < 16 {
+        return false;
+    }
+    let valid: Vec<(u32, u32)> = dims
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .collect();
+    if valid.len() < 16 {
+        return false;
+    }
+    let mut widths: Vec<u32> = valid.iter().map(|&(w, _)| w).collect();
+    let mut heights: Vec<u32> = valid.iter().map(|&(_, h)| h).collect();
+    widths.sort_unstable();
+    heights.sort_unstable();
+    let median_w = widths[widths.len() / 2];
+    let median_h = heights[heights.len() / 2];
+    if median_w < 300 || median_w > 1100 || median_h > 2600 {
+        return false;
+    }
+    // Must be mostly uniform width (webtoon slices) and vertical aspect ratio >= 1.5
+    let same_width_count = valid
+        .iter()
+        .filter(|&&(w, _)| (w as i64 - median_w as i64).abs() <= 4)
+        .count();
+    let ar = median_h as f64 / median_w as f64;
+    same_width_count * 100 >= valid.len() * 85 && ar >= 1.5
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_join_triggers_only_on_short_uniform_webtoon_slices() {
+        // Naver 78 slices of 690x1600 -> auto-join!
+        let naver = vec![Some((690, 1600)); 78];
+        assert!(should_auto_join_dims(&naver));
+
+        // Standard 8 long strips of 690x14000 (Savage And Beauty) -> do NOT auto-join
+        let savage = vec![Some((690, 14000)); 8];
+        assert!(!should_auto_join_dims(&savage));
+
+        // Standard 20-page Japanese manga (1200x1700, wide + AR < 1.5) -> do NOT auto-join
+        let manga = vec![Some((1200, 1700)); 20];
+        assert!(!should_auto_join_dims(&manga));
+    }
 
     #[test]
     fn drops_trailing_mistscans_promo_posters_on_webtoon_chapters_only() {

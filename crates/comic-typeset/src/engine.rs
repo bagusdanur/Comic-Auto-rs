@@ -214,8 +214,18 @@ impl TypesetEngine {
             let min_fs = ((avg_src_line_h * self.cfg.min_scale_ratio).round() as u32)
                 .max(self.cfg.min_font_size.min(12))
                 .min(self.cfg.max_font_size);
-            let max_fs = ((avg_src_line_h * 1.08).round() as u32)
+            let mut max_fs = ((avg_src_line_h * 1.12).round() as u32)
                 .clamp(min_fs, self.cfg.max_font_size);
+            // When an enclosed speech bubble is spacious (e.g. Korean manhwa bubbles whose raw
+            // Hangul line height is small relative to the oval), let the font scale comfortably
+            // up to fill the bubble cleanly instead of sitting tiny in the middle!
+            if surface.is_enclosed {
+                let bubble_h = surface.interior_bbox.height.max(1) as f32;
+                let bubble_w = surface.interior_bbox.width.max(1) as f32;
+                let bubble_fs_cap = ((bubble_h * 0.145).min(bubble_w * 0.11).round() as u32)
+                    .clamp(22, 34);
+                max_fs = max_fs.max(bubble_fs_cap).clamp(min_fs, self.cfg.max_font_size);
+            }
 
             let colors = extract_source_colors(reference, group.bbox, surface);
 

@@ -15,7 +15,7 @@ pub fn confirmed_credit(text: &str) -> bool {
     static STRONG_RE: OnceLock<Regex> = OnceLock::new();
     let strong = STRONG_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:luacomic\.(?:org|net|com)|rinkocomics|rinko\s*comics?|mist\s*scans?|thunder\s*scans?|en-thunderscans|ecomix\.com|discor[do]\.gg/|patreon\.com|read\s+(?:only\s+)?at|read\s+this\s+ser[il]es|read\s+the\s+chapter\s+on|reader\s+that\s+does\s+not\s+support|website\s*has\s*been\s*detected|support\s+us|your\s+support\s+means|continuing\s+to\s+publish|more\s+amazing\s+ser[il]es|quality\s+and\s+translation|translated\s+by|scanlat(?:ed|ion)\s+by|join\s+our\s+discord|www\.[a-z0-9-]+\.[a-z]{2,}|\b[a-z0-9-]*(?:scans?|comics?|omics?|m[il1e]es?|toon|manga|manhwa)\.(?:org|com|net|gg|io|to|me|tv|co|cc|xyz|site|live|club)\b)",
+            r"(?i)(?:luacomic\.(?:org|net|com)|rinkocomics|rinko\s*comics?|mist\s*scans?|thunder\s*scans?|en-thunderscans|ecomix\.com|discor[do]\.gg/|dsc\.gg/|patreon\.com|staff\s+worked\s+on\s+this\s+chapter|worked\s+on\s+this\s+chapter|read\s+(?:only\s+)?at|read\s+this\s+ser[il]es|read\s+the\s+chapter\s+on|reader\s+that\s+does\s+not\s+support|website\s*has\s*been\s*detected|support\s+us|your\s+support\s+means|continuing\s+to\s+publish|more\s+amazing\s+ser[il]es|quality\s+and\s+translation|translated\s+by|scanlat(?:ed|ion)\s+by|join\s+our\s+discord|www\.[a-z0-9-]+\.[a-z]{2,}|\b[a-z0-9-]*(?:scans?|comics?|omics?|m[il1e]es?|toon|manga|manhwa)\.(?:org|com|net|gg|io|to|me|tv|co|cc|xyz|site|live|club)\b)",
         )
         .unwrap()
     });
@@ -170,6 +170,11 @@ pub fn detect_credit_card_bands(img: &RgbImage, ocr: &OcrResult) -> CreditCardBa
     // Collect credit anchors starting near the top of the page (first anchor y < 900)
     // and chain any additional credit anchors within 650px vertically (max bottom <= 2400),
     // bridging uniform dark/white card padding as long as no comic dialogue/panel intervenes.
+    // Note: compact illustrated scanlator staff banners (e.g. MistScans' `MISTSCANS` +
+    // `STAFF WORKED ON THIS CHAPTER` + `Dsc.gg/...` + `MISTSCANS.TO` inside top 720px)
+    // naturally contain staff names and cover art between anchors, so when `first_top.y < 160`
+    // and another confirmed credit anchor lies within `y < 720` with no white gutter in between,
+    // chain them directly as one unified top banner!
     let mut top_candidates: Vec<&OcrRegion> = card_regions
         .iter()
         .copied()
@@ -183,19 +188,22 @@ pub fn detect_credit_card_bands(img: &RgbImage, ocr: &OcrResult) -> CreditCardBa
             let mut chain_count = 1usize;
             for r in top_candidates.iter().skip(1) {
                 let ry = r.bbox.y as u32;
-                let blocked = ry > chain_bottom + 12
+                let rb = r.bbox.bottom() as u32;
+                let compact_staff_banner = chain_top < 180
+                    && rb <= 760
+                    && find_uniform_gutter_down(img, chain_bottom.saturating_add(4), ry, 18)
+                        .is_none();
+                let blocked = !compact_staff_banner
+                    && ry > chain_bottom + 12
                     && has_intervening_comic_content(img, ocr, chain_bottom + 4, ry);
-                if !blocked
-                    && ry <= chain_bottom.saturating_add(650)
-                    && (r.bbox.bottom() as u32) <= 2400
-                {
-                    chain_bottom = chain_bottom.max(r.bbox.bottom() as u32);
+                if !blocked && ry <= chain_bottom.saturating_add(650) && rb <= 2400 {
+                    chain_bottom = chain_bottom.max(rb);
                     chain_count += 1;
                 } else {
                     break;
                 }
             }
-            if chain_count >= 2 && chain_bottom.saturating_sub(chain_top) >= 90 {
+            if chain_count >= 2 && chain_bottom.saturating_sub(chain_top) >= 60 {
                 let search_end = (chain_bottom + 360).min(h);
                 if let Some(mut gutter_y) =
                     find_uniform_gutter_down(img, chain_bottom.saturating_add(4), search_end, 10)

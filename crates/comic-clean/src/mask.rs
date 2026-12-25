@@ -174,13 +174,20 @@ pub fn build_glyph_mask_with_neural(
             let ch = max_y - min_y + 1;
             let touches_edge = min_x == 0 || max_x + 1 == w || min_y == 0 || max_y + 1 == h;
             let density = comp.len() as f32 / ((cw * ch).max(1) as f32);
+            // Protect elongated lines ONLY when they touch the box edge or span >= 64px;
+            // short thin strokes floating strictly inside a speech bubble (e.g. Korean `ㅡ`, `ㅣ`,
+            // punctuation dashes) MUST be erased cleanly so zero black bars remain!
+            let is_border_line =
+                is_elongated_line(cw, ch) && (touches_edge || cw >= 64 || ch >= 64);
+            let is_thin_or_hollow = density < 0.34 || ch <= 10 || cw <= 10;
             let is_curved_border = touches_edge
+                && is_thin_or_hollow
                 && (cw * 4 >= w * 3
                     || ch * 4 >= h * 3
                     || (cw.max(ch) >= 28
                         && density < 0.30
                         && continues_as_external_dark_line(img, work_box, &comp, w, h)));
-            if is_elongated_line(cw, ch) || is_curved_border {
+            if is_border_line || is_curved_border {
                 for &(px, py) in &comp {
                     protected_border[py * w + px] = 255;
                 }

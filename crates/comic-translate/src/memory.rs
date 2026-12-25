@@ -623,12 +623,28 @@ fn split_clitic_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)\b(ku)\s+([a-z]{3,})\b").unwrap())
 }
 
+fn stray_dot_punct_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\.([?!])").unwrap())
+}
+
+fn missing_space_after_punct_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"([?!])([A-Za-z])").unwrap())
+}
+
 /// Apply deterministic Indonesian post-processing:
 /// - normalize split clitics (`ku kumpulkan` -> `kukumpulkan`)
+/// - normalize stray `.?` / missing space after `?`/`!` (`Rambut.?Terus` -> `Rambut? Terus`)
 /// - restore canonical aliases
 /// - apply pronoun policy
 pub fn postprocess_indonesian(text: &str, memory: &ComicMemory) -> String {
     let mut out = text.trim().to_string();
+    out = stray_dot_punct_re().replace_all(&out, "$1").into_owned();
+    out = missing_space_after_punct_re()
+        .replace_all(&out, "$1 $2")
+        .into_owned();
+
     // Join erroneously split `ku <verb>` clitics
     out = split_clitic_re()
         .replace_all(&out, |caps: &Captures<'_>| {
@@ -662,6 +678,10 @@ mod tests {
         let mem = ComicMemory::default();
         assert_eq!(postprocess_indonesian("ku kumpulkan semua", &mem), "kukumpulkan semua");
         assert_eq!(postprocess_indonesian("ku tidak tahu", &mem), "ku tidak tahu");
+        assert_eq!(
+            postprocess_indonesian("Diawarnai rambut.?Terus bajunya kenapa?!Astaga", &mem),
+            "Diawarnai rambut? Terus bajunya kenapa?! Astaga"
+        );
     }
 
     #[test]

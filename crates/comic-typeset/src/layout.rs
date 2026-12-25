@@ -292,16 +292,35 @@ pub fn fit_text_in_bubble_contour(
         return None;
     }
 
-    // 1. Precompute per-row horizontal interior spans [left, right]
+    // 1. Precompute per-row LONGEST CONTIGUOUS horizontal interior run [left, right].
+    //    Using the longest contiguous run (instead of first..last) ensures jagged shout-bubble
+    //    spikes or double-bubble concave notches NEVER get bridged as fake interior width!
     let mut spans: Vec<Option<(usize, usize)>> = Vec::with_capacity(mh);
     let mut max_span_w = 0usize;
     let mut first_y = mh;
     let mut last_y = 0usize;
     for y in 0..mh {
         let row = &mask[y * mw..(y + 1) * mw];
-        let l = row.iter().position(|&v| v > 0);
-        let r = row.iter().rposition(|&v| v > 0);
-        if let (Some(lx), Some(rx)) = (l, r) {
+        let mut best: Option<(usize, usize)> = None;
+        let mut best_w = 0usize;
+        let mut x = 0usize;
+        while x < mw {
+            if row[x] > 0 {
+                let start = x;
+                while x < mw && row[x] > 0 {
+                    x += 1;
+                }
+                let end = x - 1;
+                let sw = end - start + 1;
+                if sw > best_w {
+                    best_w = sw;
+                    best = Some((start, end));
+                }
+            } else {
+                x += 1;
+            }
+        }
+        if let Some((lx, rx)) = best {
             let sw = rx - lx + 1;
             max_span_w = max_span_w.max(sw);
             first_y = first_y.min(y);
@@ -315,7 +334,7 @@ pub fn fit_text_in_bubble_contour(
         return None;
     }
 
-    // Only activate contour wrapping on genuinely curved/oval bubbles (top/bottom edges taper < 90% of max width)
+    // Only activate contour wrapping on genuinely curved/oval/jagged bubbles (top/bottom edges taper < 92% of max width)
     let span_h = last_y - first_y + 1;
     let edge_band = (span_h as f32 * 0.16).round().max(3.0) as usize;
     let top_sample_w = spans[first_y..(first_y + edge_band).min(mh)]
@@ -336,45 +355,55 @@ pub fn fit_text_in_bubble_contour(
         return None;
     }
 
-    let pad_x = (max_span_w as f32 * 0.055).clamp(5.0, 14.0);
-    let pad_y = (span_h as f32 * 0.05).clamp(4.0, 12.0);
+    let pad_x = (max_span_w as f32 * 0.068).clamp(6.0, 16.0);
+    let pad_y = (span_h as f32 * 0.065).clamp(6.0, 16.0);
     let safe_y_min = first_y as f32 + pad_y;
     let safe_y_max = (last_y as f32 - pad_y).max(safe_y_min + 1.0);
     let usable_h = safe_y_max - safe_y_min;
     let rel_anchor_cy = anchor_cy - interior_bbox.y as f32;
 
-    // Helper: compute conservative safe width & horizontal center for vertical band [y1, y2] in mask coords
+    // Helper: compute TRUE contiguous horizontal intersection across ALL rows in vertical band [y1, y2]
+    // so every single pixel of a rendered line (top, middle, and bottom) stays 100% inside the bubble mask!
     let band_chord = |y1: f32, y2: f32| -> Option<(f32, f32)> {
         let r1 = (y1.floor() as isize).clamp(0, (mh - 1) as isize) as usize;
         let r2 = (y2.ceil() as isize).clamp(r1 as isize, (mh - 1) as isize) as usize;
-        let mut widths: Vec<f32> = Vec::with_capacity(r2 - r1 + 1);
-        let mut cx_sum = 0.0f32;
+        let mut inter_l = 0usize;
+        let mut inter_r = mw.saturating_sub(1);
+        let mut rows_ok = 0usize;
         for y in r1..=r2 {
-            if let Some((lx, rx)) = spans[y] {
-                let w = (rx - lx + 1) as f32 - pad_x * 2.0;
-                widths.push(w);
-                cx_sum += (lx + rx) as f32 * 0.5;
+            let Some((lx, rx)) = spans[y] else {
+                return None;
+            };
+            if rows_ok == 0 {
+                inter_l = lx;
+                inter_r = rx;
+            } else {
+                inter_l = inter_l.max(lx);
+                inter_r = inter_r.min(rx);
             }
+            if inter_r <= inter_l {
+                return None;
+            }
+            rows_ok += 1;
         }
-        if widths.is_empty() {
+        if rows_ok == 0 {
             return None;
         }
-        widths.sort_by(|a, b| a.total_cmp(b));
-        // 15th percentile ignores 1-2px border noise while staying strictly inside the curved outline
-        let p_idx = ((widths.len() as f32 * 0.15).floor() as usize).min(widths.len() - 1);
-        let safe_w = widths[p_idx];
+        let safe_w = (inter_r - inter_l + 1) as f32 - pad_x * 2.0;
         if safe_w < 20.0 {
             return None;
         }
-        let mean_cx = interior_bbox.x as f32 + cx_sum / widths.len() as f32;
+        let mean_cx = interior_bbox.x as f32 + (inter_l + inter_r) as f32 * 0.5;
         Some((safe_w, mean_cx))
     };
 
     let min_fs = min_font_size.max(8);
     let max_fs = max_font_size.max(min_fs);
+    // Prefer shrinking a couple px over ugly mid-word hyphenation (`OLAH-RAGA`, `KE-NAPA`)
+    let no_hyphen_floor = min_fs.saturating_sub(4).max(12).min(min_fs);
 
-    for allow_hyphenation in [false, true] {
-        for fs in (min_fs..=max_fs).rev() {
+    for (allow_hyphenation, floor_fs) in [(false, no_hyphen_floor), (true, min_fs)] {
+        for fs in (floor_fs..=max_fs).rev() {
             let scale = PxScale::from(fs as f32);
             let scaled = font.as_scaled(scale);
             let line_h = (scaled.ascent() - scaled.descent()).max(fs as f32 * 0.92);
@@ -456,9 +485,10 @@ pub fn fit_text_in_box(
     }
     let min_fs = min_font_size.max(8);
     let max_fs = max_font_size.max(min_fs);
+    let no_hyphen_floor = min_fs.saturating_sub(4).max(12).min(min_fs);
 
-    for allow_hyphenation in [false, true] {
-        for fs in (min_fs..=max_fs).rev() {
+    for (allow_hyphenation, floor_fs) in [(false, no_hyphen_floor), (true, min_fs)] {
+        for fs in (floor_fs..=max_fs).rev() {
             let scale = PxScale::from(fs as f32);
             if !allow_hyphenation {
                 // Reject this font size if any single word exceeds avail_w
