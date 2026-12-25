@@ -4,9 +4,11 @@ use image::RgbImage;
 use std::collections::VecDeque;
 
 /// Reject thin elongated lines (bubble borders / panel outlines) from being treated as glyphs.
-/// Direct port of production `elongated_line` rule (`w > max(14, h*9)` or `h > max(18, w*12)`).
+/// Requires stroke thickness <= 14px so wide white-outlined headline text (e.g. 600x47px title banners)
+/// whose outlines fuse into one connected component is never misclassified as a thin panel border.
 pub fn is_elongated_line(width: usize, height: usize) -> bool {
-    width > (height * 9).max(14) || height > (width * 12).max(18)
+    (height <= 14 && width > (height * 9).max(14))
+        || (width <= 14 && height > (width * 12).max(18))
 }
 
 /// Build a glyph-only binary mask (row-major `0` or `255`) within `work_box`.
