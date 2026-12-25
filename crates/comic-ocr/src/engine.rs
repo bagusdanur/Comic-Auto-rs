@@ -11,7 +11,6 @@ use ort::value::Tensor;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -449,11 +448,24 @@ impl OcrEngine {
     /// - `Ko` uses `models/ocr/ko/rec.onnx` + Hangul dictionary when installed.
     /// - `Ja` auto-enables Hybrid CTD block grouping and rotates vertical column crops.
     /// - `Zh` handles both horizontal and vertical column crops with PP-OCRv5 Hanzi dict.
+    /// - `Auto` automatically probes Korean Hangul (`ko/rec.onnx`) when default recognition
+    ///   yields low confidence or missing text, and detects JP/ZH scripts for downstream grouping/LLM.
     pub fn recognize_page_for_language(
         &self,
         img: &RgbImage,
         lang: OcrLanguage,
     ) -> Result<(OcrResult, Option<GrayImage>)> {
+        let (res, mask, _detected) = self.recognize_page_with_auto_lang(img, lang)?;
+        Ok((res, mask))
+    }
+
+    /// Same as `recognize_page_for_language`, also returning the effective/auto-detected `OcrLanguage`
+    /// so multi-page jobs in `Auto` mode can lock onto Korean/Japanese/Chinese for remaining pages.
+    pub fn recognize_page_with_auto_lang(
+        &self,
+        img: &RgbImage,
+        lang: OcrLanguage,
+    ) -> Result<(OcrResult, Option<GrayImage>, OcrLanguage)> {
         let started = Instant::now();
         let (width, height) = img.dimensions();
         let mode = self.detector_mode();
@@ -464,27 +476,26 @@ impl OcrEngine {
         let loaded = Self::ensure_loaded(&self.cfg, need_det, need_ctd, need_ko, &mut guard)?;
         let active_ctd = need_ctd && loaded.ctd.is_some();
         let active_hybrid = active_ctd && loaded.det.is_some() && mode != OcrDetectorMode::Ctd;
-        let use_ko_rec = need_ko && loaded.ko_rec.is_some();
+        let mut use_ko_rec = need_ko && loaded.ko_rec.is_some();
         let allow_vertical = lang.supports_vertical();
+        let auto_vertical_fallback = lang == OcrLanguage::Auto;
 
         let ranges = tile_ranges(height, self.cfg.tile_height, self.cfg.tile_overlap);
 
-        let mut all_regions: Vec<OcrRegion> = Vec::new();
+        let mut all_global_boxes: Vec<BBox> = Vec::new();
         let mut all_blocks: Vec<BBox> = Vec::new();
         let mut full_mask: Option<GrayImage> = if active_ctd {
             Some(GrayImage::new(width, height))
         } else {
             None
         };
-        let mut next_idx = 1usize;
 
+        // Pass 1: Detect all text boxes across tiles
         for (top, bottom) in ranges {
             let tile_h = bottom - top;
             let tile = imageops::crop_imm(img, 0, top, width, tile_h).to_image();
 
             let boxes = if active_hybrid {
-                // Hybrid: fast PP-OCR DBNet finds crisp lines first; run CTD-INT8 on tiles with text
-                // (or always on Japanese manga pages so CTD recovers vertical speech bubbles!).
                 let det_sess = loaded.det.as_mut().unwrap();
                 let mut det_boxes = detect_boxes_dbnet(
                     det_sess,
@@ -505,11 +516,11 @@ impl OcrEngine {
                         "Tile Hybrid (PP-OCR + CTD) detections"
                     );
                     for b in &out.block_boxes {
-                        let gb = BBox::new(b.x, b.y + top as i32, b.width, b.height).clamp(width, height);
+                        let gb = BBox::new(b.x, b.y + top as i32, b.width, b.height)
+                            .clamp(width, height);
                         if gb.width >= 6 && gb.height >= 6 {
                             all_blocks.push(gb);
                         }
-                        // Recover compact stylized comic text blocks that PP-OCR DBNet missed
                         let recoverable = if lang == OcrLanguage::Ja {
                             b.width >= 14 && b.height >= 14 && b.width <= 120 && b.height <= 420
                         } else {
@@ -540,7 +551,8 @@ impl OcrEngine {
                     "Tile standalone CTD detections"
                 );
                 for b in &out.block_boxes {
-                    let gb = BBox::new(b.x, b.y + top as i32, b.width, b.height).clamp(width, height);
+                    let gb = BBox::new(b.x, b.y + top as i32, b.width, b.height)
+                        .clamp(width, height);
                     if gb.width >= 6 && gb.height >= 6 {
                         all_blocks.push(gb);
                     }
@@ -548,7 +560,6 @@ impl OcrEngine {
                 if let Some(ref mut fmask) = full_mask {
                     blend_tile_mask_max(fmask, &out.text_mask, top, width, height);
                 }
-                // If `ctd-int8.onnx` (no `det` head) was invoked in `Ctd` mode, pair with PP-OCR lines.
                 if out.line_boxes.is_empty() && loaded.det.is_some() {
                     let det_sess = loaded.det.as_mut().unwrap();
                     detect_boxes_dbnet(
@@ -576,13 +587,6 @@ impl OcrEngine {
                 det_boxes
             };
 
-            let (rec_sess, rec_dict): (&mut Session, &[String]) = if use_ko_rec {
-                let (s, d) = loaded.ko_rec.as_mut().unwrap();
-                (s, d.as_slice())
-            } else {
-                (&mut loaded.rec, loaded.dict.as_slice())
-            };
-
             for local_box in boxes {
                 let global_box = BBox::new(
                     local_box.x,
@@ -591,79 +595,147 @@ impl OcrEngine {
                     local_box.height,
                 )
                 .clamp(width, height);
-                if global_box.width < 4 || global_box.height < 4 {
-                    continue;
+                if global_box.width >= 4 && global_box.height >= 4 {
+                    all_global_boxes.push(global_box);
                 }
+            }
+        }
 
-                let crop = imageops::crop_imm(
-                    img,
-                    global_box.x as u32,
-                    global_box.y as u32,
-                    global_box.width as u32,
-                    global_box.height as u32,
-                )
-                .to_image();
+        // Pass 2: Recognize crops with selected session
+        let (mut all_regions, raw_records) = {
+            let (rec_sess, rec_dict): (&mut Session, &[String]) = if use_ko_rec {
+                let (s, d) = loaded.ko_rec.as_mut().unwrap();
+                (s, d.as_slice())
+            } else {
+                (&mut loaded.rec, loaded.dict.as_slice())
+            };
+            recognize_boxes_with_session(
+                img,
+                &all_global_boxes,
+                rec_sess,
+                rec_dict,
+                self.cfg.rec_img_height,
+                self.cfg.rec_max_width,
+                self.cfg.retry_confidence_below,
+                allow_vertical,
+                auto_vertical_fallback,
+            )?
+        };
 
-                let (mut text, mut conf) = recognize_crop_smart(
-                    rec_sess,
-                    rec_dict,
-                    &crop,
-                    self.cfg.rec_img_height,
-                    self.cfg.rec_max_width,
-                    allow_vertical,
-                )?;
+        let mut detected_lang = lang;
 
-                // Low-confidence tight-crop retry (mirrors `translate_test.py`)
-                if conf < self.cfg.retry_confidence_below && !text.is_empty() {
-                    let tight_box = global_box.expand(4, 4, width, height);
-                    if tight_box.width >= 6 && tight_box.height >= 6 {
-                        let tight_crop = imageops::crop_imm(
-                            img,
-                            tight_box.x as u32,
-                            tight_box.y as u32,
-                            tight_box.width as u32,
-                            tight_box.height as u32,
-                        )
-                        .to_image();
-                        if let Ok((retry_text, retry_conf)) = recognize_crop_smart(
-                            rec_sess,
-                            rec_dict,
-                            &tight_crop,
-                            self.cfg.rec_img_height,
-                            self.cfg.rec_max_width,
-                            allow_vertical,
+        // Pass 2b (Auto mode only): If default EN/JP/ZH recognizer struggled (low confidence,
+        // dropped boxes, or uncertain Hanzi) and Korean ONNX is installed, probe up to 5 largest
+        // boxes with Korean PP-OCRv5. Zero overhead on clear English/Japanese/Chinese pages!
+        if lang == OcrLanguage::Auto
+            && self.ko_model_present()
+            && should_probe_korean(&raw_records)
+        {
+            if loaded.ko_rec.is_none() {
+                if let (Some(ko_rec_path), Some(ko_dict_path)) = (
+                    self.cfg.ko_rec_model_path.as_ref(),
+                    self.cfg.ko_dict_path.as_ref(),
+                ) {
+                    if let Ok(env) = comic_core::shared_ort_env() {
+                        match Self::load_rec_and_dict(
+                            &env,
+                            ko_rec_path,
+                            ko_dict_path,
+                            self.cfg.intra_threads,
+                            "korean",
                         ) {
-                            let old_letters =
-                                text.chars().filter(|c| c.is_alphanumeric()).count();
-                            let new_letters =
-                                retry_text.chars().filter(|c| c.is_alphanumeric()).count();
-                            if retry_better(new_letters, retry_conf, old_letters, conf) {
-                                text = retry_text;
-                                conf = retry_conf;
-                            }
+                            Ok(pair) => loaded.ko_rec = Some(pair),
+                            Err(err) => warn!(error = %err, "Failed to lazy-load Korean OCR model for Auto probe"),
                         }
                     }
                 }
+            }
 
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                all_regions.push(OcrRegion {
-                    id: format!("ocr-{:04}", next_idx),
-                    text: trimmed.to_string(),
-                    confidence: conf,
-                    bbox: global_box,
-                    polygon: vec![
-                        [global_box.x, global_box.y],
-                        [global_box.right(), global_box.y],
-                        [global_box.right(), global_box.bottom()],
-                        [global_box.x, global_box.bottom()],
-                    ],
-                    angle_deg: 0.0,
-                    block_id: None,
+            if let Some((ref mut ko_sess, ref ko_dict)) = loaded.ko_rec {
+                let mut candidates: Vec<usize> = raw_records
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (b, _, _))| b.width >= 14 && b.height >= 12)
+                    .map(|(i, _)| i)
+                    .collect();
+                candidates.sort_by(|&a, &b| {
+                    let aa = raw_records[a].0.width as i64 * raw_records[a].0.height as i64;
+                    let bb = raw_records[b].0.width as i64 * raw_records[b].0.height as i64;
+                    bb.cmp(&aa)
                 });
-                next_idx += 1;
+                candidates.truncate(5);
+
+                if !candidates.is_empty() {
+                    let mut hangul_chars = 0usize;
+                    let mut ko_conf_sum = 0.0f32;
+                    let mut def_conf_sum = 0.0f32;
+                    let mut ko_nonempty = 0usize;
+                    let mut def_nonempty = 0usize;
+
+                    for &ci in &candidates {
+                        let (bbox, ref def_txt, def_conf) = raw_records[ci];
+                        if !def_txt.trim().is_empty() && def_conf >= 0.45 {
+                            def_nonempty += 1;
+                            def_conf_sum += def_conf;
+                        }
+                        let crop = imageops::crop_imm(
+                            img,
+                            bbox.x as u32,
+                            bbox.y as u32,
+                            bbox.width as u32,
+                            bbox.height as u32,
+                        )
+                        .to_image();
+                        if let Ok((kt, kc)) = recognize_crop(
+                            ko_sess,
+                            ko_dict.as_slice(),
+                            &crop,
+                            self.cfg.rec_img_height,
+                            self.cfg.rec_max_width,
+                        ) {
+                            let kt_trim = kt.trim();
+                            if !kt_trim.is_empty() {
+                                ko_nonempty += 1;
+                                ko_conf_sum += kc;
+                                hangul_chars += kt_trim
+                                    .chars()
+                                    .filter(|c| ('\u{AC00}'..='\u{D7A3}').contains(c))
+                                    .count();
+                            }
+                        }
+                    }
+
+                    let n = candidates.len() as f32;
+                    let ko_avg = ko_conf_sum / n;
+                    let def_avg = def_conf_sum / n;
+                    if hangul_chars >= 2
+                        && ko_avg >= 0.72
+                        && (ko_avg > def_avg + 0.08
+                            || (ko_nonempty > def_nonempty && ko_avg >= 0.80))
+                    {
+                        info!(
+                            probed = candidates.len(),
+                            hangul_chars,
+                            ko_avg = (ko_avg * 100.0).round() / 100.0,
+                            def_avg = (def_avg * 100.0).round() / 100.0,
+                            "Auto-detected Korean Hangul script; re-recognizing page with PP-OCRv5 Korean"
+                        );
+                        let (ko_regions, _) = recognize_boxes_with_session(
+                            img,
+                            &all_global_boxes,
+                            ko_sess,
+                            ko_dict.as_slice(),
+                            self.cfg.rec_img_height,
+                            self.cfg.rec_max_width,
+                            self.cfg.retry_confidence_below,
+                            false,
+                            false,
+                        )?;
+                        all_regions = ko_regions;
+                        use_ko_rec = true;
+                        detected_lang = OcrLanguage::Ko;
+                    }
+                }
             }
         }
 
@@ -682,6 +754,10 @@ impl OcrEngine {
             }
         }
 
+        if detected_lang == OcrLanguage::Auto {
+            detected_lang = infer_script_language(&deduped);
+        }
+
         let snap = SystemSnapshot::capture();
         let seconds = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
         let base_backend = if active_hybrid {
@@ -693,8 +769,8 @@ impl OcrEngine {
         };
         let backend = if use_ko_rec {
             format!("{base_backend}-ko")
-        } else if lang != OcrLanguage::Auto {
-            format!("{base_backend}-{}", lang.as_str())
+        } else if detected_lang != OcrLanguage::Auto {
+            format!("{base_backend}-{}", detected_lang.as_str())
         } else {
             base_backend.to_string()
         };
@@ -709,7 +785,7 @@ impl OcrEngine {
             regions: deduped,
             text_blocks,
         };
-        Ok((res, full_mask))
+        Ok((res, full_mask, detected_lang))
     }
 }
 
@@ -887,8 +963,181 @@ fn detect_boxes_dbnet(
 
 /// Orientation-aware wrapper around `recognize_crop`:
 /// When `allow_vertical` is true (`Ja` / `Zh`) and the crop is a tall vertical text column
+/// Recognize all detected global text boxes using `rec_sess` + `rec_dict` (with low-confidence
+/// tight-crop retry), returning both valid `OcrRegion`s and raw per-box records for Auto probing.
+#[allow(clippy::too_many_arguments)]
+fn recognize_boxes_with_session(
+    img: &RgbImage,
+    global_boxes: &[BBox],
+    rec_sess: &mut Session,
+    rec_dict: &[String],
+    rec_img_height: u32,
+    rec_max_width: u32,
+    retry_confidence_below: f32,
+    allow_vertical: bool,
+    auto_vertical_fallback: bool,
+) -> Result<(Vec<OcrRegion>, Vec<(BBox, String, f32)>)> {
+    let (width, height) = img.dimensions();
+    let mut regions = Vec::with_capacity(global_boxes.len());
+    let mut raw_records = Vec::with_capacity(global_boxes.len());
+    let mut next_idx = 1usize;
+
+    for &global_box in global_boxes {
+        let crop = imageops::crop_imm(
+            img,
+            global_box.x as u32,
+            global_box.y as u32,
+            global_box.width as u32,
+            global_box.height as u32,
+        )
+        .to_image();
+
+        let (mut text, mut conf) = recognize_crop_smart(
+            rec_sess,
+            rec_dict,
+            &crop,
+            rec_img_height,
+            rec_max_width,
+            allow_vertical,
+            auto_vertical_fallback,
+        )?;
+
+        if conf < retry_confidence_below && !text.is_empty() {
+            let tight_box = global_box.expand(4, 4, width, height);
+            if tight_box.width >= 6 && tight_box.height >= 6 {
+                let tight_crop = imageops::crop_imm(
+                    img,
+                    tight_box.x as u32,
+                    tight_box.y as u32,
+                    tight_box.width as u32,
+                    tight_box.height as u32,
+                )
+                .to_image();
+                if let Ok((retry_text, retry_conf)) = recognize_crop_smart(
+                    rec_sess,
+                    rec_dict,
+                    &tight_crop,
+                    rec_img_height,
+                    rec_max_width,
+                    allow_vertical,
+                    auto_vertical_fallback,
+                ) {
+                    let old_letters = text.chars().filter(|c| c.is_alphanumeric()).count();
+                    let new_letters = retry_text.chars().filter(|c| c.is_alphanumeric()).count();
+                    if retry_better(new_letters, retry_conf, old_letters, conf) {
+                        text = retry_text;
+                        conf = retry_conf;
+                    }
+                }
+            }
+        }
+
+        let trimmed = text.trim().to_string();
+        raw_records.push((global_box, trimmed.clone(), conf));
+        if trimmed.is_empty() {
+            continue;
+        }
+        regions.push(OcrRegion {
+            id: format!("ocr-{:04}", next_idx),
+            text: trimmed,
+            confidence: conf,
+            bbox: global_box,
+            polygon: vec![
+                [global_box.x, global_box.y],
+                [global_box.right(), global_box.y],
+                [global_box.right(), global_box.bottom()],
+                [global_box.x, global_box.bottom()],
+            ],
+            angle_deg: 0.0,
+            block_id: None,
+        });
+        next_idx += 1;
+    }
+    Ok((regions, raw_records))
+}
+
+/// Decide whether default EN/JP/ZH recognition results in `Auto` mode look weak or uncertain
+/// enough to warrant a lightweight Korean Hangul probe. Returns `false` immediately on clear
+/// English, Japanese, or high-confidence Chinese pages (zero overhead).
+fn should_probe_korean(records: &[(BBox, String, f32)]) -> bool {
+    if records.is_empty() {
+        return false;
+    }
+    let mut latin_chars = 0usize;
+    let mut kana_chars = 0usize;
+    let mut cjk_chars = 0usize;
+    let mut valid_count = 0usize;
+    let mut conf_sum = 0.0f32;
+
+    for (_, txt, conf) in records {
+        let t = txt.trim();
+        if !t.is_empty() && *conf >= 0.45 {
+            valid_count += 1;
+            conf_sum += *conf;
+        }
+        for c in t.chars() {
+            if c.is_ascii_alphabetic() {
+                latin_chars += 1;
+            } else if ('\u{3040}'..='\u{30FF}').contains(&c) {
+                kana_chars += 1;
+            } else if ('\u{4E00}'..='\u{9FFF}').contains(&c) {
+                cjk_chars += 1;
+            }
+        }
+    }
+
+    let avg_conf = conf_sum / records.len() as f32;
+    if kana_chars >= 3 {
+        return false;
+    }
+    if valid_count * 2 >= records.len() && avg_conf >= 0.85 && latin_chars >= 6 {
+        return false;
+    }
+    if valid_count * 2 >= records.len() && avg_conf >= 0.88 && cjk_chars >= 6 {
+        return false;
+    }
+    true
+}
+
+/// Infer RAW script language from recognized regions when running in `OcrLanguage::Auto`.
+fn infer_script_language(regions: &[OcrRegion]) -> OcrLanguage {
+    let mut hangul = 0usize;
+    let mut kana = 0usize;
+    let mut hanzi = 0usize;
+    let mut latin = 0usize;
+    for r in regions {
+        if r.confidence < 0.50 {
+            continue;
+        }
+        for c in r.text.chars() {
+            if ('\u{AC00}'..='\u{D7A3}').contains(&c) {
+                hangul += 1;
+            } else if ('\u{3040}'..='\u{30FF}').contains(&c) {
+                kana += 1;
+            } else if ('\u{4E00}'..='\u{9FFF}').contains(&c) {
+                hanzi += 1;
+            } else if c.is_ascii_alphabetic() {
+                latin += 1;
+            }
+        }
+    }
+    if hangul >= 2 {
+        OcrLanguage::Ko
+    } else if kana >= 2 {
+        OcrLanguage::Ja
+    } else if hanzi >= 4 && hanzi > latin {
+        OcrLanguage::Zh
+    } else {
+        OcrLanguage::Auto
+    }
+}
+
+/// Recognize a cropped text region. When `allow_vertical` is true and the crop is vertically oriented
 /// (`height > width * 1.45`), rotates 90° counterclockwise (`rotate270`, matching PaddleOCR's
 /// vertical recognition convention) and falls back/compares with unrotated if confidence is low.
+/// When `auto_vertical_fallback` is true (`Auto` mode), runs unrotated first and only tries
+/// `rotate270` for clearly tall crops (`height > width * 1.65`) when unrotated confidence is low,
+/// keeping rotated output only if it yields CJK/Kana characters at higher confidence.
 fn recognize_crop_smart(
     session: &mut Session,
     dict: &[String],
@@ -896,6 +1145,7 @@ fn recognize_crop_smart(
     target_h: u32,
     max_w: u32,
     allow_vertical: bool,
+    auto_vertical_fallback: bool,
 ) -> Result<(String, f32)> {
     let (cw, ch) = crop.dimensions();
     if allow_vertical && cw > 0 && (ch as f32) > (cw as f32 * 1.45) {
@@ -912,7 +1162,24 @@ fn recognize_crop_smart(
         }
         return Ok((rot_text, rot_conf));
     }
-    recognize_crop(session, dict, crop, target_h, max_w)
+
+    let (raw_text, raw_conf) = recognize_crop(session, dict, crop, target_h, max_w)?;
+    if auto_vertical_fallback
+        && cw > 0
+        && (ch as f32) > (cw as f32 * 1.65)
+        && (raw_text.trim().is_empty() || raw_conf < 0.72)
+    {
+        let rotated = imageops::rotate270(crop);
+        let (rot_text, rot_conf) = recognize_crop(session, dict, &rotated, target_h, max_w)?;
+        let rot_cjk = rot_text
+            .chars()
+            .filter(|c| ('\u{3040}'..='\u{30FF}').contains(c) || ('\u{4E00}'..='\u{9FFF}').contains(c))
+            .count();
+        if rot_cjk >= 2 && rot_conf > raw_conf + 0.08 && rot_conf >= 0.70 {
+            return Ok((rot_text, rot_conf));
+        }
+    }
+    Ok((raw_text, raw_conf))
 }
 
 /// Run CRNN / SVTR text recognition on a cropped text line image.
@@ -1012,3 +1279,67 @@ fn softmax_at(row: &[f32], idx: usize, max_val: f32) -> f32 {
         (row[idx] - max_val).exp() / denom
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_reg(text: &str, conf: f32) -> OcrRegion {
+        OcrRegion {
+            id: "ocr-0001".into(),
+            text: text.into(),
+            confidence: conf,
+            bbox: BBox::new(10, 10, 120, 32),
+            polygon: vec![],
+            angle_deg: 0.0,
+            block_id: None,
+        }
+    }
+
+    #[test]
+    fn korean_probe_skips_clear_english_and_triggers_on_korean_misreads() {
+        let bb = BBox::new(10, 10, 200, 40);
+        // Clear English: skip Korean probe (0ms overhead)
+        let en = vec![
+            (bb, "ARE YOU SURE ABOUT THIS?".into(), 0.96),
+            (bb, "YES, LET'S GO!".into(), 0.94),
+        ];
+        assert!(!should_probe_korean(&en));
+
+        // Korean misread by default model as low-confidence Hanzi (actual Ch.6 failure pattern!)
+        let ko_misread = vec![
+            (bb, "召叶证.".into(), 0.51),
+            (bb, "引，对引！".into(), 0.64),
+            (bb, String::new(), 0.0),
+        ];
+        assert!(should_probe_korean(&ko_misread));
+
+        // Clear Japanese Kana: skip Korean probe
+        let ja = vec![
+            (bb, "お兄ちゃん待ってよ！".into(), 0.92),
+            (bb, "どこへ行くの？".into(), 0.95),
+        ];
+        assert!(!should_probe_korean(&ja));
+    }
+
+    #[test]
+    fn infer_script_language_distinguishes_ko_ja_zh_and_en() {
+        assert_eq!(
+            infer_script_language(&[mk_reg("김서아 아빠 정치인", 0.98)]),
+            OcrLanguage::Ko
+        );
+        assert_eq!(
+            infer_script_language(&[mk_reg("お兄ちゃん待ってよ！", 0.93)]),
+            OcrLanguage::Ja
+        );
+        assert_eq!(
+            infer_script_language(&[mk_reg("师兄，快跑！魔兽来了！", 0.99)]),
+            OcrLanguage::Zh
+        );
+        assert_eq!(
+            infer_script_language(&[mk_reg("WHAT ARE YOU DOING HERE?", 0.96)]),
+            OcrLanguage::Auto
+        );
+    }
+}
+

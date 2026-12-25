@@ -194,20 +194,28 @@ async fn main() -> Result<()> {
             let runtime = PipelineRuntime::build(cfg)?;
             let loaded = image::open(&image_path)?.to_rgb8();
             let source_lang = comic_ocr::OcrLanguage::from_str_lossy(&lang);
-            let (ocr, _) = runtime.ocr.recognize_page_for_language(&loaded, source_lang)?;
+            let (ocr, _, detected_lang) = runtime
+                .ocr
+                .recognize_page_with_auto_lang(&loaded, source_lang)?;
+            let eff_lang = if source_lang == comic_ocr::OcrLanguage::Auto {
+                detected_lang
+            } else {
+                source_lang
+            };
             let groups = comic_ocr::group_ocr_regions_with_image(
                 &ocr.regions,
                 &loaded,
                 &comic_ocr::GroupingConfig {
-                    rtl_reading_order: source_lang.is_rtl(),
-                    vertical_text_mode: source_lang.supports_vertical(),
+                    rtl_reading_order: eff_lang.is_rtl(),
+                    vertical_text_mode: eff_lang.supports_vertical(),
                     ..Default::default()
                 },
             );
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "lang": source_lang.as_str(),
+                    "lang": eff_lang.as_str(),
+                    "requested_lang": source_lang.as_str(),
                     "ocr": ocr,
                     "groups": groups,
                 }))?
@@ -246,11 +254,18 @@ fn run_benchmark(
     let (img, mut groups) = if let Some(p) = path {
         let loaded = image::open(p)?.to_rgb8();
         let t_ocr = Instant::now();
-        let (ocr, nmask) = if runtime.ocr.models_present() {
-            let (o, m) = runtime.ocr.recognize_page_for_language(&loaded, source_lang)?;
-            (Some(o), m)
+        let (ocr, nmask, detected_lang) = if runtime.ocr.models_present() {
+            let (o, m, dl) = runtime
+                .ocr
+                .recognize_page_with_auto_lang(&loaded, source_lang)?;
+            (Some(o), m, dl)
         } else {
-            (None, None)
+            (None, None, source_lang)
+        };
+        let eff_lang = if source_lang == comic_ocr::OcrLanguage::Auto {
+            detected_lang
+        } else {
+            source_lang
         };
         d_ocr_ms = t_ocr.elapsed().as_secs_f64() * 1000.0;
         let gs = ocr
@@ -260,8 +275,8 @@ fn run_benchmark(
                     &r.regions,
                     &loaded,
                     &comic_ocr::GroupingConfig {
-                        rtl_reading_order: source_lang.is_rtl(),
-                        vertical_text_mode: source_lang.supports_vertical(),
+                        rtl_reading_order: eff_lang.is_rtl(),
+                        vertical_text_mode: eff_lang.supports_vertical(),
                         ..Default::default()
                     },
                 )

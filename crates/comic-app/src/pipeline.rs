@@ -26,6 +26,7 @@ struct PrefetchedPage {
     ocr_result: comic_core::OcrResult,
     neural_text_mask: Option<image::GrayImage>,
     ocr_seconds: f64,
+    detected_lang: OcrLanguage,
 }
 
 struct TranslatedPageWork {
@@ -184,15 +185,16 @@ impl PipelineRuntime {
         self.ocr
             .set_detector_mode(OcrDetectorMode::from_str_lossy(&det_mode));
         let t0 = Instant::now();
-        let (ocr_result, neural_text_mask) = self
+        let (ocr_result, neural_text_mask, detected_lang) = self
             .ocr
-            .recognize_page_for_language(&source_img, source_lang)?;
+            .recognize_page_with_auto_lang(&source_img, source_lang)?;
         let ocr_seconds = round2(t0.elapsed().as_secs_f64());
         Ok(PrefetchedPage {
             source_img,
             ocr_result,
             neural_text_mask,
             ocr_seconds,
+            detected_lang,
         })
     }
 
@@ -266,7 +268,13 @@ impl PipelineRuntime {
             ocr_result,
             neural_text_mask,
             ocr_seconds,
+            detected_lang,
         } = prefetched;
+        let effective_lang = if source_lang == OcrLanguage::Auto {
+            detected_lang
+        } else {
+            source_lang
+        };
         let inpaint_pref = self
             .db
             .get_setting("inpaint_backend", &self.cfg.inpaint_backend)
@@ -287,8 +295,8 @@ impl PipelineRuntime {
             &GroupingConfig {
                 min_confidence: (self.cfg.ocr_confidence_threshold - 0.15).max(0.45),
                 min_y,
-                rtl_reading_order: source_lang.is_rtl(),
-                vertical_text_mode: source_lang.supports_vertical(),
+                rtl_reading_order: effective_lang.is_rtl(),
+                vertical_text_mode: effective_lang.supports_vertical(),
                 ..Default::default()
             },
         );
@@ -354,10 +362,10 @@ impl PipelineRuntime {
         };
 
         let t0 = Instant::now();
-        let source_lang_hint = if source_lang == OcrLanguage::Auto {
+        let source_lang_hint = if effective_lang == OcrLanguage::Auto {
             None
         } else {
-            Some(source_lang.as_str())
+            Some(effective_lang.as_str())
         };
         let tl_res = self
             .translator
@@ -747,7 +755,7 @@ impl PipelineRuntime {
             .get("min_y")
             .and_then(|v| v.as_i64())
             .unwrap_or(0) as i32;
-        let source_lang = self.resolve_job_source_language(job);
+        let mut source_lang = self.resolve_job_source_language(job);
         if source_lang != OcrLanguage::Auto {
             info!(
                 job_id = %job.id,
@@ -832,18 +840,31 @@ impl PipelineRuntime {
             } else {
                 let rt = Arc::clone(self);
                 let path_owned = page_path.clone();
-                tokio::task::spawn_blocking(move || rt.decode_and_ocr_page(&path_owned, source_lang))
+                let lang_now = source_lang;
+                tokio::task::spawn_blocking(move || rt.decode_and_ocr_page(&path_owned, lang_now))
                     .await
                     .map_err(|e| anyhow!("OCR task failed: {e}"))??
             };
+
+            // Lock onto auto-detected non-Latin script (Ko/Ja/Zh) for remaining pages of this chapter
+            if source_lang == OcrLanguage::Auto && prefetched.detected_lang != OcrLanguage::Auto {
+                source_lang = prefetched.detected_lang;
+                info!(
+                    job_id = %job.id,
+                    page = page_num,
+                    detected_lang = source_lang.as_str(),
+                    "Auto-detected RAW language; locking for remaining chapter pages"
+                );
+            }
 
             // 2. Immediately prefetch OCR for page N+1 on CPU while page N runs network LLM
             //    and page N-1 finishes Clean/MI-GAN/Typeset/Branding in the background!
             if idx + 1 < total_pages {
                 let rt = Arc::clone(self);
                 let next_path = source_pages[idx + 1].clone();
+                let lang_next = source_lang;
                 next_ocr = Some(tokio::task::spawn_blocking(move || {
-                    rt.decode_and_ocr_page(&next_path, source_lang)
+                    rt.decode_and_ocr_page(&next_path, lang_next)
                 }));
             }
 
