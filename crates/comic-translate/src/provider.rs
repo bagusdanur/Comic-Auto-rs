@@ -279,8 +279,9 @@ impl TranslationClient {
     ) -> Result<TranslationResult> {
         let started = Instant::now();
 
-        // Pre-filter tiny background signs/shelf micro-labels, transit boards, packaging, & Korean SFX
-        // so original artwork stays 100% crisp and untouched without wasting LLM or MI-GAN calls.
+        // Pre-filter tiny background signs/shelf micro-labels, transit boards, packaging, Korean SFX,
+        // and standalone tilted/large phone-contact headers (e.g. bare unpunctuated `서아`/`김서아` on a phone screen)
+        // so original artwork & phone UI stay 100% crisp and untouched without wasting LLM calls.
         let mut bg_skipped = vec![false; groups.len()];
         for (idx, g) in groups.iter_mut().enumerate() {
             if g.is_promo || g.text.trim().is_empty() {
@@ -290,7 +291,15 @@ impl TranslationClient {
                 .and_then(|m| m.get(&g.id).copied())
                 .unwrap_or(false);
             let avg_line_h = group_avg_line_h(g);
-            if should_skip_background_artwork(&g.text, g.bbox.height, avg_line_h, is_enclosed) {
+            if should_skip_background_artwork(&g.text, g.bbox.height, avg_line_h, is_enclosed)
+                || is_standalone_phone_contact_name(
+                    &g.text,
+                    avg_line_h,
+                    is_enclosed,
+                    glossary,
+                    memory,
+                )
+            {
                 g.is_sfx = true;
                 bg_skipped[idx] = true;
             }
@@ -931,6 +940,46 @@ fn group_avg_line_h(g: &DialogueGroup) -> f32 {
     }
 }
 
+/// Deterministic detector for standalone phone-screen contact headers / nametags
+/// (e.g. tilted bare `서아` or `김서아` on a phone contact card without any sentence punctuation).
+/// Triggers ONLY when `text` is a single unpunctuated token matching a known character name in
+/// `glossary` / `memory.terminology` AND sits on a large/tilted UI box (`avg_line_h >= 62.0`)
+/// or outside a speech bubble (`!is_enclosed`). Never triggers on punctuated/vocative dialogue
+/// like `"김서아."`, `"서아야 안녕!"`, or `"어?서주인?"`.
+pub fn is_standalone_phone_contact_name(
+    text: &str,
+    avg_line_h: f32,
+    is_enclosed: bool,
+    glossary: &HashMap<String, String>,
+    memory: &ComicMemory,
+) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.split_whitespace().count() != 1 {
+        return false;
+    }
+    let has_punct = trimmed
+        .chars()
+        .any(|c| matches!(c, '?' | '!' | '.' | ',' | '~' | '…' | ':' | ';'));
+    if has_punct {
+        return false;
+    }
+    let char_count = trimmed.chars().count();
+    if !(2..=5).contains(&char_count) {
+        return false;
+    }
+    let is_known_term = glossary.contains_key(trimmed)
+        || memory.terminology.contains_key(trimmed)
+        || glossary.keys().any(|k| k.eq_ignore_ascii_case(trimmed))
+        || memory
+            .terminology
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(trimmed));
+    if !is_known_term {
+        return false;
+    }
+    !is_enclosed || avg_line_h >= 62.0
+}
+
 /// Returns `true` when a group is clearly real comic dialogue/thought that MUST NOT be silently
 /// dropped if an LLM over-aggressively emits `"__SKIP__"` (e.g. a multi-word speech bubble with
 /// a 1-char OCR typo like `나 받기만 했지 주는 건 이번이 처의`, or a 1-syllable reply inside an
@@ -1261,9 +1310,19 @@ mod tests {
             18.0,
             false
         ));
-        // Phone contact headers MUST remain skippable by LLM
+        // Phone contact headers MUST remain skippable by LLM & caught deterministically
         assert!(!is_protected_dialogue("서아", 76, 76.0, false));
         assert!(!is_protected_dialogue("김서아", 101, 101.0, true));
+
+        let mut mem = ComicMemory::default();
+        mem.terminology.insert("서아".into(), "Seo-ah".into());
+        mem.terminology.insert("김서아".into(), "Kim Seo-ah".into());
+        let empty_glossary = HashMap::new();
+        assert!(is_standalone_phone_contact_name("서아", 76.0, true, &empty_glossary, &mem));
+        assert!(is_standalone_phone_contact_name("김서아", 101.0, true, &empty_glossary, &mem));
+        assert!(!is_standalone_phone_contact_name("김서아.", 45.0, true, &empty_glossary, &mem));
+        assert!(!is_standalone_phone_contact_name("서아야 안녕!", 42.0, true, &empty_glossary, &mem));
+        assert!(!is_standalone_phone_contact_name("뛰지마", 28.0, true, &empty_glossary, &mem));
     }
 
     #[test]
