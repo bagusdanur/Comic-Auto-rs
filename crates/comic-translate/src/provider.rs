@@ -279,31 +279,29 @@ impl TranslationClient {
     ) -> Result<TranslationResult> {
         let started = Instant::now();
 
-        // Pre-filter non-enclosed tiny background signs, transit boards, packaging, & Korean SFX
+        // Pre-filter tiny background signs/shelf micro-labels, transit boards, packaging, & Korean SFX
         // so original artwork stays 100% crisp and untouched without wasting LLM or MI-GAN calls.
-        for g in groups.iter_mut() {
+        let mut bg_skipped = vec![false; groups.len()];
+        for (idx, g) in groups.iter_mut().enumerate() {
             if g.is_promo || g.text.trim().is_empty() {
                 continue;
             }
             let is_enclosed = enclosed_hints
                 .and_then(|m| m.get(&g.id).copied())
                 .unwrap_or(false);
-            let avg_line_h = if !g.region_bboxes.is_empty() {
-                g.region_bboxes.iter().map(|b| b.height).sum::<i32>() as f32
-                    / g.region_bboxes.len() as f32
-            } else {
-                g.bbox.height as f32
-            };
+            let avg_line_h = group_avg_line_h(g);
             if should_skip_background_artwork(&g.text, g.bbox.height, avg_line_h, is_enclosed) {
                 g.is_sfx = true;
+                bg_skipped[idx] = true;
             }
         }
 
         let translatable: Vec<(usize, String, String)> = groups
             .iter()
             .enumerate()
-            .filter(|(_, g)| {
-                !g.is_promo
+            .filter(|(idx, g)| {
+                !bg_skipped[*idx]
+                    && !g.is_promo
                     && !g.text.trim().is_empty()
                     && !should_skip_tiny_sfx(&g.text, g.is_sfx)
                     && !(g.is_sfx && !enclosed_hints.and_then(|m| m.get(&g.id).copied()).unwrap_or(false))
