@@ -1066,6 +1066,13 @@ pub fn is_protected_dialogue(
         return true;
     }
 
+    // Tall dramatic story labels / title overlays over characters (e.g. 52px `DISTRICT 3`,
+    // `JEONGWON MIDDLE & HIGH SCHOOL`, `DISCIPLINE COMMITTEE`, `"THE WILD HORSE OF DISTRICT 0"`).
+    // Never mistake big 34px+ story captions for tiny background street signs!
+    if avg_line_h >= 34.0 && substantive_chars >= 5 {
+        return true;
+    }
+
     false
 }
 
