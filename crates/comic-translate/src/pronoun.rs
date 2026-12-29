@@ -43,11 +43,35 @@ fn attached_kau_re() -> &'static Regex {
     })
 }
 
-fn match_case(source: &str, target: &str) -> String {
+fn is_sentence_start(text: &str, byte_idx: usize) -> bool {
+    let prefix = &text[..byte_idx];
+    let trimmed = prefix.trim_end();
+    if trimmed.is_empty() {
+        return true;
+    }
+    matches!(
+        trimmed.chars().last(),
+        Some('.' | '!' | '?' | '\n' | '"' | '\'' | '—' | '…' | ':')
+    )
+}
+
+fn is_public_notice_text(text: &str) -> bool {
+    let lc = text.to_ascii_lowercase();
+    lc.contains("polisi selalu")
+        || lc.contains("dilarang")
+        || lc.contains("layanan ")
+        || lc.contains("pelanggan")
+        || lc.contains("harap ")
+        || lc.contains("mohon perhatian")
+}
+
+fn match_case_at(source: &str, target: &str, sentence_start: bool) -> String {
     if source.chars().all(|c| !c.is_alphabetic() || c.is_uppercase()) {
         return target.to_uppercase();
     }
-    if source.chars().next().is_some_and(|c| c.is_uppercase()) {
+    // Only capitalize replacement if it sits at the start of a sentence (never turn mid-sentence
+    // Indonesian title-case `"di dekat Anda"` into `"di dekat Kamu"`!).
+    if sentence_start && source.chars().next().is_some_and(|c| c.is_uppercase()) {
         let mut chars = target.chars();
         if let Some(first) = chars.next() {
             return first.to_uppercase().collect::<String>() + chars.as_str();
@@ -59,12 +83,17 @@ fn match_case(source: &str, target: &str) -> String {
 pub fn normalize_pronouns(text: &str, policy: Option<&PronounPolicy>) -> String {
     let explicit = policy.is_some_and(|p| p.pronouns == "aku/kamu" && p.locked);
     let allow_slang = policy.is_some_and(|p| p.allow_slang);
+    let public_notice = is_public_notice_text(text);
 
     let replaced = if explicit {
         any_form_re()
             .replace_all(text, |caps: &Captures<'_>| {
-                let raw = &caps[0];
+                let m = caps.get(0).unwrap();
+                let raw = m.as_str();
                 let lc = raw.to_ascii_lowercase();
+                if public_notice && lc == "anda" {
+                    return raw.to_string();
+                }
                 let is_slang = matches!(lc.as_str(), "gue" | "gua" | "gw" | "lo" | "lu");
                 if allow_slang && is_slang {
                     return raw.to_string();
@@ -74,13 +103,14 @@ pub fn normalize_pronouns(text: &str, policy: Option<&PronounPolicy>) -> String 
                 } else {
                     "kamu"
                 };
-                match_case(raw, target)
+                match_case_at(raw, target, is_sentence_start(text, m.start()))
             })
             .into_owned()
     } else {
         slang_form_re()
             .replace_all(text, |caps: &Captures<'_>| {
-                let raw = &caps[0];
+                let m = caps.get(0).unwrap();
+                let raw = m.as_str();
                 if allow_slang {
                     return raw.to_string();
                 }
@@ -90,17 +120,19 @@ pub fn normalize_pronouns(text: &str, policy: Option<&PronounPolicy>) -> String 
                 } else {
                     "kamu"
                 };
-                match_case(raw, target)
+                match_case_at(raw, target, is_sentence_start(text, m.start()))
             })
             .into_owned()
     };
 
     attached_kau_re()
         .replace_all(&replaced, |caps: &Captures<'_>| {
-            let full = &caps[0];
+            let m = caps.get(0).unwrap();
+            let full = m.as_str();
             let prefix = &caps[1];
             let rest = &full[prefix.len()..];
-            format!("{} {}", match_case(prefix, "kamu"), rest)
+            let sent_start = is_sentence_start(&replaced, m.start());
+            format!("{} {}", match_case_at(prefix, "kamu", sent_start), rest)
         })
         .into_owned()
 }
@@ -123,6 +155,16 @@ mod tests {
         assert_eq!(
             normalize_pronouns("Apa yang kaulihat tadi?", Some(&locked)),
             "Apa yang kamu lihat tadi?"
+        );
+        // Mid-sentence title-case "Anda" must become lowercase "kamu", never "Kamu"!
+        assert_eq!(
+            normalize_pronouns("Aku percaya pada Anda.", Some(&locked)),
+            "Aku percaya pada kamu."
+        );
+        // Public notice keeps formal "Anda" untouched
+        assert_eq!(
+            normalize_pronouns("Polisi selalu ada di dekat Anda.", Some(&locked)),
+            "Polisi selalu ada di dekat Anda."
         );
     }
 

@@ -38,6 +38,7 @@ struct TranslatedPageWork {
     neural_text_mask: Option<image::GrayImage>,
     ocr_seconds: f64,
     groups: Vec<DialogueGroup>,
+    surface_map: Option<comic_core::SurfaceMap>,
     durations: HashMap<String, f64>,
     total_started: Instant,
     stamp_logo: bool,
@@ -329,6 +330,7 @@ impl PipelineRuntime {
                 neural_text_mask,
                 ocr_seconds,
                 groups,
+                surface_map: None,
                 durations,
                 total_started,
                 stamp_logo,
@@ -336,10 +338,32 @@ impl PipelineRuntime {
             });
         }
 
+        // Stage 2.5: Surface Analysis V2 (in-memory, ~0.02s) — run BEFORE translation so we know
+        // which regions sit inside enclosed speech bubbles vs floating on background artwork/UI,
+        // preventing over-translation of tiny street signs, packaging, phone UI, & decorative SFX!
+        let t0 = Instant::now();
+        let surface_map = analyze_surfaces(&source_img, &groups);
+        durations.insert("SURFACE_ANALYSIS_V2".into(), round2(t0.elapsed().as_secs_f64()));
+        std::fs::write(
+            page_meta_dir.join("surface-map.json"),
+            serde_json::to_string_pretty(&surface_map)?,
+        )?;
+        let enclosed_hints: HashMap<String, bool> = surface_map
+            .regions
+            .iter()
+            .map(|r| (r.group_id.clone(), r.is_enclosed))
+            .collect();
+
         // Stage 3: Lightweight Vision Speaker Context (only when page has Kakak/Adik kinship terms) + Async LLM Translation
         let vision_enabled = self
             .db
             .get_setting("vision_context_enabled", "true")
+            .unwrap_or_else(|_| "true".into())
+            .trim()
+            .eq_ignore_ascii_case("true");
+        let polish_enabled = self
+            .db
+            .get_setting("translation_polish_enabled", "true")
             .unwrap_or_else(|_| "true".into())
             .trim()
             .eq_ignore_ascii_case("true");
@@ -369,7 +393,7 @@ impl PipelineRuntime {
         };
         let tl_res = self
             .translator
-            .translate_groups_with_vision_and_lang(
+            .translate_groups_full(
                 &mut groups,
                 provider,
                 model_override,
@@ -384,6 +408,8 @@ impl PipelineRuntime {
                     Some(&vision_hints)
                 },
                 source_lang_hint,
+                Some(&enclosed_hints),
+                polish_enabled,
             )
             .await?;
         durations.insert("TRANSLATION".into(), round2(t0.elapsed().as_secs_f64()));
@@ -401,6 +427,7 @@ impl PipelineRuntime {
             neural_text_mask,
             ocr_seconds,
             groups,
+            surface_map: Some(surface_map),
             durations,
             total_started,
             stamp_logo,
@@ -408,7 +435,7 @@ impl PipelineRuntime {
         })
     }
 
-    /// Stage 4–8 (CPU-bound): Surface analysis, MI-GAN/LaMa cleaning, Typesetting v5,
+    /// Stage 4–8 (CPU-bound): MI-GAN/LaMa cleaning, Typesetting v5,
     /// Branding/Cropping, Quality V2 validation, and PNG persistence.
     fn render_translated_page(
         &self,
@@ -423,6 +450,7 @@ impl PipelineRuntime {
             neural_text_mask,
             ocr_seconds,
             mut groups,
+            surface_map,
             mut durations,
             total_started,
             stamp_logo,
@@ -484,14 +512,20 @@ impl PipelineRuntime {
             return Ok((status, vec![], vec![]));
         }
 
-        // Stage 4: Surface Analysis V2 (in-memory)
-        let t0 = Instant::now();
-        let surface_map = analyze_surfaces(&source_img, &groups);
-        durations.insert("SURFACE_ANALYSIS_V2".into(), round2(t0.elapsed().as_secs_f64()));
-        std::fs::write(
-            page_meta_dir.join("surface-map.json"),
-            serde_json::to_string_pretty(&surface_map)?,
-        )?;
+        // Reuse precomputed Surface Analysis V2 (computed prior to translation for context hints)
+        let surface_map = match surface_map {
+            Some(sm) => sm,
+            None => {
+                let t0 = Instant::now();
+                let sm = analyze_surfaces(&source_img, &groups);
+                durations.insert("SURFACE_ANALYSIS_V2".into(), round2(t0.elapsed().as_secs_f64()));
+                std::fs::write(
+                    page_meta_dir.join("surface-map.json"),
+                    serde_json::to_string_pretty(&sm)?,
+                )?;
+                sm
+            }
+        };
 
         // Stage 5: Text Removal + Neural ONNX Inpainting (MI-GAN fast CPU / LaMa) with optional CTD pixel mask
         let t0 = Instant::now();

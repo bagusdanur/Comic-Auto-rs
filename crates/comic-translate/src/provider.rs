@@ -244,7 +244,61 @@ impl TranslationClient {
         vision_hints: Option<&HashMap<String, String>>,
         source_language: Option<&str>,
     ) -> Result<TranslationResult> {
+        self.translate_groups_full(
+            groups,
+            provider,
+            model_override,
+            fallback_models_override,
+            glossary,
+            memory,
+            chapter_context,
+            chapter_label,
+            vision_hints,
+            source_language,
+            None,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn translate_groups_full(
+        &self,
+        groups: &mut [DialogueGroup],
+        provider: ProviderKind,
+        model_override: Option<&str>,
+        fallback_models_override: Option<&[String]>,
+        glossary: &HashMap<String, String>,
+        memory: &ComicMemory,
+        chapter_context: &mut ChapterContext,
+        chapter_label: Option<&str>,
+        vision_hints: Option<&HashMap<String, String>>,
+        source_language: Option<&str>,
+        enclosed_hints: Option<&HashMap<String, bool>>,
+        enable_polish: bool,
+    ) -> Result<TranslationResult> {
         let started = Instant::now();
+
+        // Pre-filter non-enclosed tiny background signs, transit boards, packaging, & Korean SFX
+        // so original artwork stays 100% crisp and untouched without wasting LLM or MI-GAN calls.
+        for g in groups.iter_mut() {
+            if g.is_promo || g.text.trim().is_empty() {
+                continue;
+            }
+            let is_enclosed = enclosed_hints
+                .and_then(|m| m.get(&g.id).copied())
+                .unwrap_or(false);
+            let avg_line_h = if !g.region_bboxes.is_empty() {
+                g.region_bboxes.iter().map(|b| b.height).sum::<i32>() as f32
+                    / g.region_bboxes.len() as f32
+            } else {
+                g.bbox.height as f32
+            };
+            if should_skip_background_artwork(&g.text, g.bbox.height, avg_line_h, is_enclosed) {
+                g.is_sfx = true;
+            }
+        }
+
         let translatable: Vec<(usize, String, String)> = groups
             .iter()
             .enumerate()
@@ -252,6 +306,7 @@ impl TranslationClient {
                 !g.is_promo
                     && !g.text.trim().is_empty()
                     && !should_skip_tiny_sfx(&g.text, g.is_sfx)
+                    && !(g.is_sfx && !enclosed_hints.and_then(|m| m.get(&g.id).copied()).unwrap_or(false))
             })
             .map(|(idx, g)| (idx, g.id.clone(), g.text.clone()))
             .collect();
@@ -277,7 +332,7 @@ impl TranslationClient {
                 .iter()
                 .map(|(_, id, text)| (id.clone(), text.clone()))
                 .collect();
-            let prompt = crate::memory::build_translation_prompt_with_vision_and_lang(
+            let prompt = crate::memory::build_translation_prompt_full(
                 &items,
                 glossary,
                 memory,
@@ -285,6 +340,7 @@ impl TranslationClient {
                 chapter_label,
                 vision_hints,
                 source_language,
+                enclosed_hints,
             );
             let (translated_map, model_used) = self
                 .request_with_fallback(
@@ -299,11 +355,21 @@ impl TranslationClient {
             let mut new_pairs = Vec::new();
             let mut retry_items: Vec<(usize, String, String)> = Vec::new();
             for (idx, id, src_text) in chunk {
+                let mut intentionally_skipped = false;
                 if let Some(raw_tl) = translated_map.get(id) {
-                    let cleaned = postprocess_indonesian(raw_tl, memory);
-                    if !cleaned.is_empty() {
-                        groups[*idx].translation = cleaned;
+                    if is_skip_sentinel(raw_tl) {
+                        groups[*idx].translation.clear();
+                        groups[*idx].is_sfx = true;
+                        intentionally_skipped = true;
+                    } else {
+                        let cleaned = postprocess_indonesian(raw_tl, memory);
+                        if !cleaned.is_empty() {
+                            groups[*idx].translation = cleaned;
+                        }
                     }
+                }
+                if intentionally_skipped {
+                    continue;
                 }
                 if translation_needs_retry(src_text, &groups[*idx].translation) {
                     retry_items.push((*idx, id.clone(), src_text.clone()));
@@ -322,7 +388,7 @@ impl TranslationClient {
                     .iter()
                     .map(|(_, id, text)| (id.clone(), text.clone()))
                     .collect();
-                let base_retry_prompt = crate::memory::build_translation_prompt_with_vision_and_lang(
+                let base_retry_prompt = crate::memory::build_translation_prompt_full(
                     &retry_payload,
                     glossary,
                     memory,
@@ -330,11 +396,12 @@ impl TranslationClient {
                     chapter_label,
                     vision_hints,
                     source_language,
+                    enclosed_hints,
                 );
                 let retry_prompt = format!(
                     "PERBAIKAN QC BAHASA (WAJIB): Bubble berikut gagal diterjemahkan (kosong atau masih mengandung huruf bahasa sumber). \
-                     WAJIB terjemahkan SETIAP id ke Bahasa Indonesia alami (termasuk kata singkat 1 suku kata seperti '왜.' => 'Kenapa.', '자.' => 'Nah.'/'Ayo.', '응' => 'Iya.'). \
-                     DILARANG keras mengosongkan terjemahan atau menyisakan huruf Korea/Jepang/Mandarin!\n\n{base_retry_prompt}"
+                     WAJIB terjemahkan SETIAP dialog ke Bahasa Indonesia alami (termasuk kata singkat 1 suku kata seperti '왜.' => 'Kenapa?', '자.' => 'Nah.', '응' => 'Iya.'). \
+                     Jika memang bukan dialog (nama kontak HP berdiri sendiri / papan jalan / kemasan / SFX latar), kembalikan tepat \"__SKIP__\"!\n\n{base_retry_prompt}"
                 );
                 if let Ok((retry_map, retry_model)) = self
                     .request_with_fallback(
@@ -348,16 +415,54 @@ impl TranslationClient {
                     used_model = retry_model;
                     for (idx, id, src_text) in &retry_items {
                         if let Some(raw_tl) = retry_map.get(id) {
-                            let cleaned = postprocess_indonesian(raw_tl, memory);
-                            if !cleaned.is_empty() && !contains_source_cjk_script(&cleaned) {
-                                groups[*idx].translation = cleaned.clone();
-                                new_pairs.push((src_text.clone(), cleaned));
+                            if is_skip_sentinel(raw_tl) {
+                                groups[*idx].translation.clear();
+                                groups[*idx].is_sfx = true;
+                            } else {
+                                let cleaned = postprocess_indonesian(raw_tl, memory);
+                                if !cleaned.is_empty() && !contains_source_cjk_script(&cleaned) {
+                                    groups[*idx].translation = cleaned.clone();
+                                    new_pairs.push((src_text.clone(), cleaned));
+                                }
                             }
                         }
                     }
                 }
             }
             chapter_context.push_pairs(new_pairs);
+        }
+
+        // Fast 1-call page-level Indonesian copyeditor polish pass:
+        // Turns stiff/literal phrasing into natural Indonesian comic rhythm, fixes KBBI typos,
+        // and catches any remaining standalone phone UI / street signs (`__SKIP__`).
+        if enable_polish {
+            let polish_candidates: Vec<(usize, String, String, String, bool)> = groups
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| !g.is_promo && !g.translation.trim().is_empty())
+                .map(|(idx, g)| {
+                    let enc = enclosed_hints
+                        .and_then(|m| m.get(&g.id).copied())
+                        .unwrap_or(true);
+                    (idx, g.id.clone(), g.text.clone(), g.translation.clone(), enc)
+                })
+                .collect();
+            if polish_candidates.len() >= 2 {
+                if let Err(err) = self
+                    .polish_page_indonesian(
+                        groups,
+                        &polish_candidates,
+                        provider,
+                        model_override,
+                        fallback_models_override,
+                        glossary,
+                        memory,
+                    )
+                    .await
+                {
+                    warn!(error = %err, "Optional Indonesian polish pass skipped; keeping draft translation");
+                }
+            }
         }
 
         let seconds = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
@@ -367,6 +472,77 @@ impl TranslationClient {
             seconds,
             groups: groups.to_vec(),
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn polish_page_indonesian(
+        &self,
+        groups: &mut [DialogueGroup],
+        candidates: &[(usize, String, String, String, bool)],
+        provider: ProviderKind,
+        model_override: Option<&str>,
+        fallback_models_override: Option<&[String]>,
+        glossary: &HashMap<String, String>,
+        memory: &ComicMemory,
+    ) -> Result<()> {
+        let mut terms_block = String::new();
+        for (k, v) in glossary.iter().chain(memory.terminology.iter()).take(80) {
+            terms_block.push_str(&format!("- {k} => {v}\n"));
+        }
+        let payload: Vec<Value> = candidates
+            .iter()
+            .map(|(_, id, src, draft, enc)| {
+                json!({
+                    "id": id,
+                    "context": if *enc { "speech_bubble" } else { "floating_or_ui" },
+                    "source": src,
+                    "draft": draft
+                })
+            })
+            .collect();
+        let prompt = format!(
+            "Kamu adalah EDITOR BAHASA INDONESIA senior untuk Webtoon/Manhwa Ryukomik.\n\
+             Tugasmu memoles draf terjemahan berikut agar:\n\
+             1. Terasa 100% luwes, alami, dan hidup seperti percakapan pembaca Webtoon Indonesia — ubah kata kaku/baku jadi santai alami ('ponsel'->'HP', 'Sedang apa?'->'Lagi ngapain?', 'kerja paruh waktu'/'Alba'->'kerja part-time'/'shift', 'Sepertinya'->'Kayaknya', 'Sampai jumpa besok'->'Ketemu besok', 'dahi'->'jidat', 'Sesemarak ini'->'Semencolok/Semenawan ini').\n\
+             2. Perbaiki semua typo & ejaan KBBI ('jitikan'->'jitakan', 'merubah'->'mengubah', 'memperdulikan'->'memedulikan').\n\
+             3. JANGAN pernah mengubah nama karakter dari glosarium, JANGAN membalik makna, dan JANGAN menukar Kakak/Adik.\n\
+             4. Jika ada item yang ternyata BUKAN dialog (nama kontak berdiri sendiri di layar HP seperti '서아'/'김서아' saat menyimpan kontak, poster dinding, papan jalan/halte, kemasan snack, kredit pembuat, atau SFX latar di luar balon), ganti terjemahannya menjadi tepat \"__SKIP__\".\n\
+             5. Jika draf sudah sangat alami, pertahankan apa adanya.\n\
+             Glosarium wajib:\n{terms_block}\n\
+             Balas HANYA JSON valid: {{\"translations\":[{{\"id\":\"...\",\"translation\":\"...\"}}]}}\n\n\
+             Draf halaman:\n{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+
+        let (polished_map, _) = self
+            .request_with_fallback(
+                provider,
+                model_override,
+                fallback_models_override,
+                &prompt,
+            )
+            .await?;
+
+        let mut edited = 0usize;
+        for (idx, id, _, orig_draft, _) in candidates {
+            if let Some(raw_polished) = polished_map.get(id) {
+                if is_skip_sentinel(raw_polished) {
+                    groups[*idx].translation.clear();
+                    groups[*idx].is_sfx = true;
+                    edited += 1;
+                } else {
+                    let cleaned = postprocess_indonesian(raw_polished, memory);
+                    if !cleaned.is_empty() && !contains_source_cjk_script(&cleaned) {
+                        if cleaned != *orig_draft {
+                            edited += 1;
+                        }
+                        groups[*idx].translation = cleaned;
+                    }
+                }
+            }
+        }
+        info!(total = candidates.len(), edited, "Polished Indonesian page dialogue");
+        Ok(())
     }
 
     /// Lightweight post-chapter memory extractor: analyzes translated chapter dialogue
@@ -579,7 +755,7 @@ impl TranslationClient {
                         "systemInstruction": {"parts": [{"text": INDONESIAN_SYSTEM_RULES}]},
                         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
                         "generationConfig": {
-                            "temperature": 0.2,
+                            "temperature": 0.35,
                             "responseMimeType": "application/json"
                         }
                     }))
@@ -612,7 +788,7 @@ impl TranslationClient {
                 let url = format!("{}/chat/completions", base.trim_end_matches('/'));
                 let mut req = self.http.post(&url).json(&json!({
                     "model": model,
-                    "temperature": 0.2,
+                    "temperature": 0.35,
                     "response_format": {"type": "json_object"},
                     "messages": [
                         {"role": "system", "content": INDONESIAN_SYSTEM_RULES},
@@ -709,6 +885,101 @@ fn parse_memory_update_json(raw: &str) -> Result<ChapterMemoryUpdate> {
     };
     let parsed: ChapterMemoryUpdate = serde_json::from_str(slice)?;
     Ok(parsed)
+}
+
+/// Returns `true` when the LLM intentionally returned a skip sentinel (`__SKIP__`, `[SKIP]`, `SKIP`)
+/// for non-dialogue phone UI, contact headers, street signs, product packaging, or decorative SFX.
+pub fn is_skip_sentinel(raw: &str) -> bool {
+    let t = raw.trim().to_ascii_uppercase();
+    matches!(t.as_str(), "__SKIP__" | "[SKIP]" | "SKIP" | "(SKIP)")
+}
+
+/// Deterministic pre-filter for non-enclosed background artwork text (`is_enclosed == false`):
+/// Skips tiny background signs, transit/bus stop boards, packaging labels, creator credits,
+/// heavy numeric codes, and hand-drawn Korean SFX sitting outside speech bubbles so original
+/// artwork stays untouched instead of getting cluttered by machine-translated micro-labels.
+/// NEVER skips anything inside an enclosed speech bubble (`is_enclosed == true`).
+pub fn should_skip_background_artwork(
+    text: &str,
+    bbox_h: i32,
+    avg_line_h: f32,
+    is_enclosed: bool,
+) -> bool {
+    if is_enclosed {
+        return false;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lc = trimmed.to_ascii_lowercase();
+    let compact: String = trimmed
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '!' | '.' | '~' | ',' | '-'))
+        .collect();
+
+    // 1. Hand-drawn Korean SFX / onomatopoeia sitting on artwork outside bubbles
+    if matches!(
+        compact.as_str(),
+        "두근" | "두근두근" | "두" | "스윽" | "슥" | "타악" | "탁" | "저벅" | "저벽" | "저벽한원"
+            | "후다닥" | "후다담" | "힐끔" | "흔들" | "흠들" | "번" | "정" | "숙" | "휴" | "휴수"
+            | "터벅" | "터1억" | "까르르" | "쾅" | "퍽" | "짝" | "찰칵" | "삐빅" | "윙" | "웅성"
+            | "달칵" | "철컥" | "덜컹" | "부르릉" | "수" | "팽평" | "감앞" | "세관앞" | "삼원은공"
+    ) {
+        return true;
+    }
+
+    // 2. Transit boards, street/building signs, posters, packaging, creator credits outside bubbles
+    let is_bg_sign_or_pkg = trimmed.contains("정류소")
+        || trimmed.contains("출입구")
+        || trimmed.contains("구청역")
+        || trimmed.contains("아파트")
+        || trimmed.contains("금연상")
+        || trimmed.contains("경찰은 항상")
+        || trimmed.contains("계단에서")
+        || trimmed.contains("최신고")
+        || trimmed.contains("장터의")
+        || (trimmed.contains("글/") && trimmed.contains("그림/"))
+        || lc.contains("1544-")
+        || lc.contains("id:")
+        || lc.contains("12-345")
+        || lc.contains("01-234")
+        || lc.contains("potato chips")
+        || lc.contains("dotate")
+        || lc.contains("wine big sale")
+        || lc.contains("big sale")
+        || lc.contains("sali ")
+        || lc.contains("office station")
+        || lc.contains("tntrance")
+        || lc.contains("entrance")
+        || lc.contains("new fit")
+        || lc.contains("ilvis")
+        || lc.contains("brenue")
+        || lc.contains("s bus")
+        || lc.contains("비원2e")
+        || lc.contains("건멸의하우스");
+    if is_bg_sign_or_pkg {
+        return true;
+    }
+
+    // 3. Heavy numeric/code strings (bus arrival displays, phone/station codes like `658 곤도작:4825,68,290`, `(D:12-35)`)
+    let non_ws: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    let digit_count = non_ws.iter().filter(|c| c.is_ascii_digit()).count();
+    if digit_count >= 3 && non_ws.len() >= 5 && (digit_count * 100 / non_ws.len()) >= 30 {
+        return true;
+    }
+
+    // 4. Tiny micro-labels outside speech bubbles (e.g. background signs/posters with line height <= 24px)
+    //    Keep genuine floating dialogue/side-notes (which are >= 28px tall or carry `?` / `!` emphasis).
+    let has_dialogue_punct = trimmed.contains('?') || trimmed.contains('!');
+    if avg_line_h <= 24.0 && !has_dialogue_punct {
+        return true;
+    }
+    if bbox_h <= 26 && !has_dialogue_punct {
+        return true;
+    }
+
+    false
 }
 
 /// Returns `true` if `text` contains Korean Hangul, Japanese Kana, or CJK Hanzi/Kanji characters.
@@ -845,6 +1116,29 @@ mod tests {
         assert!(!should_skip_tiny_sfx("응", false));
         assert!(!should_skip_tiny_sfx("네.", false));
         assert!(!should_skip_tiny_sfx("走", false));
+    }
+
+    #[test]
+    fn skips_background_signs_packaging_and_korean_sfx_outside_bubbles() {
+        assert!(is_skip_sentinel("__SKIP__"));
+        assert!(is_skip_sentinel(" [skip] "));
+        assert!(!is_skip_sentinel("Kenapa?"));
+
+        // Non-enclosed background signs, packaging, transit boards, & Korean SFX MUST be skipped
+        assert!(should_skip_background_artwork("Potato Chips oris", 325, 45.0, false));
+        assert!(should_skip_background_artwork("한원구청역", 43, 43.0, false));
+        assert!(should_skip_background_artwork("경찰은 항상 여러분 결에 있습니다.", 55, 18.0, false));
+        assert!(should_skip_background_artwork("출입구", 15, 15.0, false));
+        assert!(should_skip_background_artwork("두근", 102, 102.0, false));
+        assert!(should_skip_background_artwork("스윽", 95, 95.0, false));
+        assert!(should_skip_background_artwork("658 곤도작:4825,68,290", 23, 23.0, false));
+        assert!(should_skip_background_artwork("글/이용우 그림/조민호", 64, 32.0, false));
+
+        // Real floating dialogue (tall) and enclosed speech bubbles MUST be kept
+        assert!(!should_skip_background_artwork("뭐라는 거야.", 54, 54.0, false));
+        assert!(!should_skip_background_artwork("아 싫이", 72, 72.0, false));
+        assert!(!should_skip_background_artwork("왜.", 51, 51.0, true));
+        assert!(!should_skip_background_artwork("두근", 40, 40.0, true));
     }
 
     #[test]

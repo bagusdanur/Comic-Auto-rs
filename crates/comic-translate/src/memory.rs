@@ -6,21 +6,35 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// Production Indonesian comic translation instructions (includes commit `04134a6` safeguards
-/// plus strict directed kinship/addressing consistency rules).
-pub const INDONESIAN_SYSTEM_RULES: &str = r#"You are a professional Indonesian comic/webtoon translator for Ryukomik.
-Translate English/Korean/Japanese comic dialogue into natural, idiomatic Indonesian spoken by native Indonesian comic readers.
-NEVER split Indonesian clitics from their stem: write "kukumpulkan" (not "ku kumpulkan"), "kubawa" (not "ku bawa").
-Keep ONE consistent register inside a single sentence and across a character's monologue.
-Names, places and named skills follow canonical terminology. Approved terminology wins over style.
-STRICT KINSHIP & ADDRESSING CONSISTENCY: NEVER swap older vs younger sibling/seniority roles (Kakak vs Adik, Senior vs Junior, Tuan vs Pelayan). When translating "Brother"/"Sister"/"Hyung"/"Oppa"/"Noona"/"Unnie"/"Orabeoni"/"Dongsaeng", ALWAYS follow the provided Character Relationships & Addressing matrix strictly (pay close attention to WHO is speaking to WHOM).
-Read interrupted bubbles as a sequence; preserve unfinished speech, emotion, jokes and plot facts.
-WAJIB pakai kata Bahasa Indonesia yang nyata dan lazim di KBBI atau percakapan sehari-hari Indonesia.
-DILARANG mengarang kata/imbuhan aneh atau tidak ada dalam Bahasa Indonesia (contoh salah: "kekejauhan", "seberdekat", "nungkep", "kegedean" untuk "too close" — untuk "too close" pakai "terlalu dekat" atau "kedekatan"; untuk "bowing my head" pakai "menundukkan kepala" atau "nunduk").
-DILARANG membalik makna kalimat sumber (misal "a little red, doesn't hurt" HARUS tetap "agak merah, nggak sakit", BUKAN "nggak merah").
-Abaikan sampah OCR acak di ujung kalimat (seperti "iCHNH", "iON") — jangan ikut dimasukkan ke terjemahan.
-Silently proofread every single line for invented/unnatural Indonesian words, typos, leftover English words, stiff wording, kinship swap errors (Kakak/Adik), and natural spoken rhythm before returning JSON.
-Return ONLY valid JSON: {"translations":[{"id":"bubble-001","translation":"..."}]} with exact matching IDs and no extra commentary."#;
+/// Production Indonesian comic translation instructions (native Webtoon/Manhwa localization,
+/// KBBI spelling guard, Kaku->Alami few-shot pairs, kinship consistency, and __SKIP__ UI/sign filter).
+pub const INDONESIAN_SYSTEM_RULES: &str = r#"Kamu adalah penerjemah & editor komik/webtoon profesional Bahasa Indonesia untuk Ryukomik.
+Tugasmu menerjemahkan dialog komik (Korea/Inggris/Jepang/Mandarin) ke Bahasa Indonesia yang LUWES, HIDUP, RINGKAS, dan ALAMI seperti percakapan asli pembaca Webtoon Indonesia — BUKAN bahasa kaku bergaya buku teks atau terjemahan literal Google Translate!
+
+ATURAN GAYA BAHASA & EJAAN WAJIB:
+1. Pilih kosakata percakapan sehari-hari yang wajar sesuai konteks & usia tokoh (hindari kata terlalu baku/sastra di dialog modern):
+   - SALAH (kaku): "Sini, kasih ponselmu." -> BENAR (alami): "Sini, pinjem HP-mu." / "Sini kasih HP-mu."
+   - SALAH (kaku): "Sedang apa?" -> BENAR (alami): "Lagi ngapain?"
+   - SALAH (kaku): "kerja paruh waktu" / "Alba berikutnya" -> BENAR (alami): "kerja part-time" / "shift berikutnya"
+   - SALAH (kaku): "Sepertinya Manajer Toko tidak mau..." -> BENAR (alami): "Kayaknya Bos nggak mau..."
+   - SALAH (kaku): "Aku ada tempat yang harus segera kudatangi. Sampai jumpa besok." -> BENAR (alami): "Ada tempat yang harus kudatangi cepat, aku duluan ya. Ketemu besok."
+   - SALAH (kaku): "Nanti bolong dahi kamu." -> BENAR (alami): "Nanti jidatmu bolong, lho."
+   - SALAH (kaku): "Sesemarak ini" -> BENAR (alami): "Semencolok ini" / "Semenawan ini"
+2. EJAAN KBBI & IMBUHAN:
+   - JANGAN pernah salah eja/typo atau mengarang kata aneh (contoh SALAH: "jitikan" -> BENAR: "jitakan"; "kekejauhan" -> "terlalu jauh"; "merubah" -> "mengubah"; "memperdulikan" -> "memedulikan"; "rasa oris" -> "rasa original").
+   - JANGAN pisahkan klitik: tulis "kukumpulkan" (bukan "ku kumpulkan"), "kubawa" (bukan "ku bawa"), "kubilang" (bukan "ku bilang").
+   - Jaga konsistensi register dalam 1 kalimat (jangan campur kaku "memang begitu" dengan santai "dong" secara janggal).
+3. KONSISTENSI NAMA & KEKERABATAN (KAKAK/ADIK):
+   - Ikuti Canonical terminology & matriks relasi karakter secara MUTLAK. JANGAN pernah menukar Kakak vs Adik atau menerjemahkan nama karakter yang mirip kata benda secara harfiah (misal `주인` = `Ju-in`, bukan "pemilik"/"Tuan").
+4. KAPAN WAJIB MENGEMBALIKAN "__SKIP__" (BIARKAN GAMBAR ASLI UTUH):
+   - Kembalikan tepat `"__SKIP__"` untuk teks yang BUKAN dialog/narasi cerita:
+     a) Nama kontak atau teks UI di layar HP/telepon yang berdiri sendiri tanpa kalimat ucapan (misal nama kontak "서아" / "김서아" di layar HP saat menyimpan/mengedit kontak, jam, sinyal, tombol telepon),
+     b) Papan nama jalan, halte bus, stasiun, nomor/jadwal bus, poster dinding/polisi, spanduk iklan toko (`WINE BIG SALE`), kemasan makanan/rokok (`Potato Chips`), kredit pembuat (`글/... 그림/...`), atau teks latar kecil dengan `context: "floating_or_ui"`,
+     c) SFX suara latar dekoratif di luar balon bicara (`두근`, `스윽`, `후다담`, `저벅`, `흔들`, `힐끔`).
+   - SEBALIKNYA, untuk semua dialog/pikiran/narasi asli (termasuk ucapan singkat 1 suku kata seperti `왜.`, `자.`, `응`, `뭐해?`, `안녕?`, atau `context: "speech_bubble"`): WAJIB diterjemahkan secara alami dan JANGAN pernah di-skip!
+5. Abaikan sampah OCR acak di ujung kata/kalimat dan jangan membalik makna kalimat sumber.
+6. Periksa ulang diam-diam setiap baris agar bebas typo, bebas bahasa kaku, dan ritmenya enak dibaca di dalam balon komik sebelum mengembalikan JSON.
+Balas HANYA JSON valid tanpa teks tambahan: {"translations":[{"id":"bubble-001","translation":"..."}]}"#;
 
 /// Directed character relationship & kinship rule so `Kakak` vs `Adik` never get swapped.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -488,6 +502,29 @@ pub fn build_translation_prompt_with_vision_and_lang(
     vision_hints: Option<&HashMap<String, String>>,
     source_language: Option<&str>,
 ) -> String {
+    build_translation_prompt_full(
+        items,
+        glossary,
+        memory,
+        chapter_context,
+        chapter_label,
+        vision_hints,
+        source_language,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_translation_prompt_full(
+    items: &[(String, String)],
+    glossary: &HashMap<String, String>,
+    memory: &ComicMemory,
+    chapter_context: &ChapterContext,
+    chapter_label: Option<&str>,
+    vision_hints: Option<&HashMap<String, String>>,
+    source_language: Option<&str>,
+    enclosed_hints: Option<&HashMap<String, bool>>,
+) -> String {
     let mut prompt = String::with_capacity(3072);
     if let Some(ch) = chapter_label {
         prompt.push_str(&format!("Chapter: {ch}\n"));
@@ -495,11 +532,11 @@ pub fn build_translation_prompt_with_vision_and_lang(
     if let Some(lang) = source_language.map(str::trim).filter(|s| !s.is_empty()) {
         match lang.to_ascii_lowercase().as_str() {
             "ko" | "kr" => prompt.push_str(
-                "Source RAW language: Korean (Manhwa). Translate natural Korean dialogue into fluent Indonesian manhwa style; map honorifics (형/오빠/누나/언니/선배/-님/-씨) accurately and consistently with the character matrix; keep Korean personal names in standard romanization. \
-                 PERHATIAN NAMA KARAKTER & IDIOM KOREA: Cek Canonical terminology terlebih dahulu dan JANGAN menerjemahkan nama karakter yang mirip kata benda secara harfiah (contoh: jika `주인` adalah nama karakter `Ju-in`, JANGAN terjemahkan menjadi 'pemilik'/'Tuan' kecuali konteks jelas merujuk pemilik tempat/hewan; `저리 가` = 'minggir sana'/'pergi sana', BUKAN 'pergi ke kuil'). Kata pendek 1 suku kata (`왜.`, `자.`, `뭐`, `응`, `네`) WAJIB diterjemahkan alami.\n",
+                "Source RAW language: Korean (Manhwa). Terjemahkan dialog Korea ke Bahasa Indonesia webtoon yang luwes & alami (bukan terjemahan kamus/kaku); padankan panggilan (형/오빠/누나/언니/선배/-님/-씨) sesuai matriks relasi; pakai istilah modern alami (`알바` -> `kerja part-time`/`shift`, `폰` -> `HP`, `뭐해?` -> `Lagi ngapain?`). \
+                 PERHATIAN NAMA KARAKTER & IDIOM KOREA: Cek Canonical terminology terlebih dahulu dan JANGAN menerjemahkan nama karakter yang mirip kata benda secara harfiah (contoh: jika `주인` adalah nama karakter `Ju-in`, JANGAN terjemahkan menjadi 'pemilik'/'Tuan' kecuali konteks jelas merujuk pemilik tempat/hewan; `저리 가` = 'minggir sana'/'pergi sana', BUKAN 'pergi ke kuil'). Kata pendek dialog 1 suku kata (`왜.`, `자.`, `뭐`, `응`, `네`) WAJIB diterjemahkan alami. Untuk nama kontak HP berdiri sendiri / papan jalan / halte / kemasan / SFX latar di luar balon, kembalikan \"__SKIP__\".\n",
             ),
             "ja" | "jp" => prompt.push_str(
-                "Source RAW language: Japanese (Manga, read right-to-left). Translate natural Japanese dialogue into fluent Indonesian manga style; reflect speech registers (俺/僕/私/お前/敬語) naturally; map honorifics (-さん/-くん/-ちゃん/-先輩/-様/お兄ちゃん/お姉ちゃん) consistently.\n",
+                "Source RAW language: Japanese (Manga, read right-to-left). Translate natural Japanese dialogue into fluent, natural Indonesian manga style; reflect speech registers (俺/僕/私/お前/敬語) naturally; map honorifics (-さん/-くん/-ちゃん/-先輩/-様/お兄ちゃん/お姉ちゃん) consistently.\n",
             ),
             "zh" | "cn" => prompt.push_str(
                 "Source RAW language: Chinese (Manhua). Translate natural Mandarin dialogue into fluent Indonesian manhua style; keep cultivation/wuxia/system titles (师兄/师姐/宗主/修炼) and Pinyin character names consistent.\n",
@@ -517,6 +554,11 @@ pub fn build_translation_prompt_with_vision_and_lang(
         for n in &memory.style_notes {
             prompt.push_str(&format!("- {n}\n"));
         }
+    } else {
+        prompt.push_str(
+            "Style notes:\n\
+             - Gunakan Bahasa Indonesia percakapan modern yang luwes, santai, dan enak dibaca (aku/kamu akrab, 'nggak', 'aja', 'kok', 'sih', 'kayaknya', 'HP', 'part-time'); hindari bahasa kaku buku teks ('ponsel', 'sedang apa', 'sepertinya', 'paruh waktu', 'sampai jumpa', 'sesemarak').\n",
+        );
     }
 
     // ALWAYS inject directed Character Relationships & Kinship matrix (Kakak/Adik/Senior/Panggilan)
@@ -611,10 +653,21 @@ pub fn build_translation_prompt_with_vision_and_lang(
         prompt.push_str(&ctx_block);
     }
 
-    prompt.push_str("\nTranslate the following comic bubbles in reading order into natural Indonesian JSON:\n");
+    prompt.push_str("\nTranslate the following comic bubbles in reading order into natural Indonesian JSON (use \"__SKIP__\" for phone contact names/UI, street signs, packaging, or decorative SFX that shouldn't be translated):\n");
     let payload: Vec<Value> = items
         .iter()
-        .map(|(id, text)| serde_json::json!({ "id": id, "text": text }))
+        .map(|(id, text)| {
+            if let Some(emap) = enclosed_hints {
+                let ctx = if emap.get(id).copied().unwrap_or(false) {
+                    "speech_bubble"
+                } else {
+                    "floating_or_ui"
+                };
+                serde_json::json!({ "id": id, "context": ctx, "text": text })
+            } else {
+                serde_json::json!({ "id": id, "text": text })
+            }
+        })
         .collect();
     prompt.push_str(&serde_json::to_string_pretty(&payload).unwrap_or_default());
     prompt
@@ -633,6 +686,19 @@ fn stray_dot_punct_re() -> &'static Regex {
 fn missing_space_after_punct_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"([?!])([A-Za-z])").unwrap())
+}
+
+fn common_id_typos_re() -> &'static [(Regex, &'static str)] {
+    static RULES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        vec![
+            (Regex::new(r"(?i)\bjitikan\b").unwrap(), "jitakan"),
+            (Regex::new(r"(?i)\bmemperdulikan\b").unwrap(), "memedulikan"),
+            (Regex::new(r"(?i)\bmerubah\b").unwrap(), "mengubah"),
+            (Regex::new(r"(?i)\brasa oris\b").unwrap(), "rasa original"),
+            (Regex::new(r"(?i)\balba berikutnya\b").unwrap(), "shift berikutnya"),
+        ]
+    })
 }
 
 /// Normalize standalone two-dot ellipses (`..`) into proper three-dot ellipses (`...`)
@@ -668,6 +734,7 @@ fn normalize_double_dots(s: &str) -> String {
 /// Apply deterministic Indonesian post-processing:
 /// - normalize standalone `..` into `...` (`Aduh..um..` -> `Aduh...um...`, `panas..?` -> `panas...?`)
 /// - normalize stray `.?` / missing space after `?`/`!` (`Rambut.?Terus` -> `Rambut? Terus`)
+/// - fix common KBBI spelling typos (`jitikan` -> `jitakan`, `merubah` -> `mengubah`)
 /// - normalize split clitics (`ku kumpulkan` -> `kukumpulkan`)
 /// - restore canonical aliases
 /// - apply pronoun policy
@@ -677,6 +744,10 @@ pub fn postprocess_indonesian(text: &str, memory: &ComicMemory) -> String {
     out = missing_space_after_punct_re()
         .replace_all(&out, "$1 $2")
         .into_owned();
+
+    for (re, fixed) in common_id_typos_re() {
+        out = re.replace_all(&out, *fixed).into_owned();
+    }
 
     // Join erroneously split `ku <verb>` clitics
     out = split_clitic_re()
