@@ -95,6 +95,71 @@ pub fn group_ocr_regions_with_image(
     group_ocr_regions_inner(regions, Some(img), cfg)
 }
 
+fn is_hangul_or_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0xAC00..=0xD7A3 // Hangul Syllables
+            | 0x3040..=0x30FF // Hiragana & Katakana
+            | 0x3400..=0x4DBF // CJK Unified Ext A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+    )
+}
+
+/// Returns `true` when the narrow ring around `bbox` sits on a clean uniform speech-bubble
+/// interior (pure/off-white or solid dark fill with low luminance variance) rather than busy artwork.
+fn is_on_uniform_bubble_bg(img: &RgbImage, bbox: BBox) -> bool {
+    let (w, h) = img.dimensions();
+    if w < 8 || h < 8 {
+        return false;
+    }
+    let ring = bbox.expand(6, 6, w, h);
+    let mut lumas = Vec::new();
+    let mut white_like = 0usize;
+    let mut dark_like = 0usize;
+    let mut sample = |x: u32, y: u32| {
+        if x < w && y < h {
+            let p = img.get_pixel(x, y);
+            let min_c = p[0].min(p[1]).min(p[2]);
+            let max_c = p[0].max(p[1]).max(p[2]);
+            let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+            lumas.push(luma);
+            if min_c >= 215 && (max_c - min_c) <= 32 {
+                white_like += 1;
+            } else if max_c <= 48 && (max_c - min_c) <= 24 {
+                dark_like += 1;
+            }
+        }
+    };
+    let x1 = ring.x.max(0) as u32;
+    let x2 = (ring.right() - 1).max(0) as u32;
+    let y1 = ring.y.max(0) as u32;
+    let y2 = (ring.bottom() - 1).max(0) as u32;
+    for x in (x1..=x2.min(w - 1)).step_by(2) {
+        sample(x, y1.min(h - 1));
+        sample(x, y2.min(h - 1));
+    }
+    for y in (y1..=y2.min(h - 1)).step_by(2) {
+        sample(x1.min(w - 1), y);
+        sample(x2.min(w - 1), y);
+    }
+    if lumas.len() < 8 {
+        return false;
+    }
+    let total = lumas.len() as f32;
+    let mean = lumas.iter().sum::<f32>() / total;
+    let var = lumas
+        .iter()
+        .map(|v| {
+            let d = v - mean;
+            d * d
+        })
+        .sum::<f32>()
+        / total;
+    let std = var.sqrt();
+    let uniform_frac = (white_like.max(dark_like) as f32) / total;
+    uniform_frac >= 0.72 && std <= 30.0
+}
+
 fn group_ocr_regions_inner(
     regions: &[OcrRegion],
     img: Option<&RgbImage>,
@@ -114,9 +179,23 @@ fn group_ocr_regions_inner(
             if alnum == 0 {
                 return false;
             }
-            // Drop isolated 1-char low-confidence artwork noise (keep high-conf CJK/Hangul 1-char replies)
+            // Drop isolated 1-char low-confidence artwork noise, while preserving real 1-syllable
+            // Korean/Japanese/Chinese replies inside speech bubbles (e.g. `짝!`, `뭐,`, `왜.`, `자.`).
             if alnum == 1 && r.confidence < 0.85 {
-                return false;
+                let is_cjk = cleaned.chars().any(is_hangul_or_cjk_char);
+                let has_dialogue_punct = cleaned
+                    .chars()
+                    .any(|c| matches!(c, '!' | '?' | ',' | '.' | '…' | '~'));
+                let keep_cjk_bubble = is_cjk
+                    && r.confidence >= cfg.min_confidence
+                    && r.bbox.height >= 24
+                    && match img {
+                        Some(im) => is_on_uniform_bubble_bg(im, r.bbox),
+                        None => has_dialogue_punct || r.confidence >= 0.72,
+                    };
+                if !keep_cjk_bubble {
+                    return false;
+                }
             }
             r.confidence >= cfg.min_confidence
         })
@@ -742,5 +821,49 @@ mod tests {
         assert_eq!(groups[0].text, "お兄ちゃん待って！");
         assert_eq!(groups[1].id, "bubble-002");
         assert_eq!(groups[1].text, "どうしたの？");
+    }
+
+    #[test]
+    fn keeps_one_syllable_korean_speech_bubbles_on_uniform_bg() {
+        // White speech bubbles around `짝!` (conf=0.718, h=58) and `뭐,` (conf=0.625, h=54)
+        // plus noisy striped artwork around `죄!` (conf=0.745, h=58) and ASCII `l` (conf=0.727).
+        let mut img = RgbImage::from_pixel(600, 600, image::Rgb([120, 140, 180]));
+        // Draw noisy artwork texture at top-left (y 0..200)
+        for y in 0..200u32 {
+            for x in 0..200u32 {
+                let v = if (x + y) % 4 < 2 { 40 } else { 210 };
+                img.put_pixel(x, y, image::Rgb([v, (v / 2) as u8, 160]));
+            }
+        }
+        // Draw white speech bubble 1 at (200..360, 200..340)
+        for y in 200..340u32 {
+            for x in 200..360u32 {
+                img.put_pixel(x, y, image::Rgb([255, 255, 255]));
+            }
+        }
+        // Draw white speech bubble 2 at (100..260, 400..540)
+        for y in 400..540u32 {
+            for x in 100..260u32 {
+                img.put_pixel(x, y, image::Rgb([255, 255, 255]));
+            }
+        }
+        let mk_conf = |id: &str, text: &str, x: i32, y: i32, w: i32, h: i32, conf: f32| OcrRegion {
+            id: id.into(),
+            text: text.into(),
+            confidence: conf,
+            bbox: BBox::new(x, y, w, h),
+            polygon: vec![],
+            angle_deg: 0.0,
+            block_id: None,
+        };
+        let regions = vec![
+            mk_conf("art_sfx", "죄!", 20, 40, 63, 58, 0.745),
+            mk_conf("ascii_noise", "l", 240, 240, 20, 30, 0.727),
+            mk_conf("kkwak", "짝!", 245, 245, 63, 58, 0.718),
+            mk_conf("mwo", "뭐,", 140, 445, 78, 54, 0.625),
+        ];
+        let groups = group_ocr_regions_with_image(&regions, &img, &GroupingConfig::default());
+        let texts: Vec<&str> = groups.iter().map(|g| g.text.as_str()).collect();
+        assert_eq!(texts, vec!["짝!", "뭐,"]);
     }
 }

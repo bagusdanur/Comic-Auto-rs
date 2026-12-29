@@ -155,8 +155,8 @@ fn classify_group_surface(img: &RgbImage, group: &DialogueGroup) -> SurfaceRegio
 ///    so `typeset_page` never hard-clips Indonesian text to the English word silhouette.
 fn grow_enclosed_light_bubble(img: &RgbImage, bbox: BBox) -> Option<(BBox, Vec<u8>)> {
     let (img_w, img_h) = img.dimensions();
-    let pad_x = (bbox.width * 2).clamp(280, 480);
-    let pad_y = (bbox.height * 3).clamp(320, 560);
+    let pad_x = (bbox.width * 2).clamp(340, 560);
+    let pad_y = (bbox.height * 4).clamp(440, 680);
     let crop_box = bbox.expand(pad_x, pad_y, img_w, img_h);
     let cw = crop_box.width as usize;
     let ch = crop_box.height as usize;

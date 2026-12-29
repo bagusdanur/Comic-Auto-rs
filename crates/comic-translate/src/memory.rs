@@ -31,8 +31,10 @@ ATURAN GAYA BAHASA & EJAAN WAJIB:
      a) Nama kontak atau teks UI di layar HP/telepon yang berdiri sendiri tanpa kalimat ucapan (misal nama kontak "서아" / "김서아" di layar HP saat menyimpan/mengedit kontak, jam, sinyal, tombol telepon),
      b) Papan nama jalan, halte bus, stasiun, nomor/jadwal bus, poster dinding/polisi, spanduk iklan toko (`WINE BIG SALE`), kemasan makanan/rokok (`Potato Chips`), kredit pembuat (`글/... 그림/...`), atau teks latar kecil dengan `context: "floating_or_ui"`,
      c) SFX suara latar dekoratif di luar balon bicara (`두근`, `스윽`, `후다담`, `저벅`, `흔들`, `힐끔`).
-   - SEBALIKNYA, untuk semua dialog/pikiran/narasi asli (termasuk ucapan singkat 1 suku kata seperti `왜.`, `자.`, `응`, `뭐해?`, `안녕?`, atau `context: "speech_bubble"`): WAJIB diterjemahkan secara alami dan JANGAN pernah di-skip!
-5. Abaikan sampah OCR acak di ujung kata/kalimat dan jangan membalik makna kalimat sumber.
+   - SEBALIKNYA, untuk semua dialog/pikiran/narasi asli (termasuk ucapan singkat 1 suku kata seperti `왜.`, `자.`, `응`, `뭐,`, `꺅!`, `뭐해?`, `안녕?`, atau `context: "speech_bubble"`): WAJIB diterjemahkan secara alami dan JANGAN pernah di-skip!
+5. BALON TERBELAH & TYPO OCR:
+   - Jika 2 balon berurutan memecah 1 kata/seruan yang sama (contoh `아잇 깜..` + `짝이야.!!` = `깜짝이야!!`), terjemahkan secara bersambung alami (misal `"Aduh, bikin..."` + `"kaget aja!!"`), JANGAN pecah jadi kata yang salah arti (seperti `"Bercanda!!"`).
+   - Jika teks OCR punya 1 huruf typo ringan di tepi balon (contoh `처의` = `처음`, `쥐봐~` = `줘봐~`, `웨일..` = `웬일..`, `짝!` saat terkejut/menjerit = `꺅!`), pahami maksud kalimat aslinya dari konteks sekitar lalu terjemahkan alami; JANGAN pernah meng-skip kalimat dialog hanya karena ada 1 huruf OCR typo!
 6. Periksa ulang diam-diam setiap baris agar bebas typo, bebas bahasa kaku, dan ritmenya enak dibaca di dalam balon komik sebelum mengembalikan JSON.
 Balas HANYA JSON valid tanpa teks tambahan: {"translations":[{"id":"bubble-001","translation":"..."}]}"#;
 

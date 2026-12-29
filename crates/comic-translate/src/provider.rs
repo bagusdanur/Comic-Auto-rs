@@ -355,12 +355,26 @@ impl TranslationClient {
             let mut new_pairs = Vec::new();
             let mut retry_items: Vec<(usize, String, String)> = Vec::new();
             for (idx, id, src_text) in chunk {
+                let is_enc = enclosed_hints
+                    .and_then(|m| m.get(id).copied())
+                    .unwrap_or(false);
+                let avg_lh = group_avg_line_h(&groups[*idx]);
+                let protected = is_protected_dialogue(src_text, groups[*idx].bbox.height, avg_lh, is_enc);
                 let mut intentionally_skipped = false;
                 if let Some(raw_tl) = translated_map.get(id) {
                     if is_skip_sentinel(raw_tl) {
-                        groups[*idx].translation.clear();
-                        groups[*idx].is_sfx = true;
-                        intentionally_skipped = true;
+                        if protected {
+                            warn!(
+                                id = %id,
+                                text = %src_text,
+                                is_enclosed = is_enc,
+                                "LLM returned __SKIP__ for protected dialogue bubble; forcing retry"
+                            );
+                        } else {
+                            groups[*idx].translation.clear();
+                            groups[*idx].is_sfx = true;
+                            intentionally_skipped = true;
+                        }
                     } else {
                         let cleaned = postprocess_indonesian(raw_tl, memory);
                         if !cleaned.is_empty() {
@@ -399,9 +413,9 @@ impl TranslationClient {
                     enclosed_hints,
                 );
                 let retry_prompt = format!(
-                    "PERBAIKAN QC BAHASA (WAJIB): Bubble berikut gagal diterjemahkan (kosong atau masih mengandung huruf bahasa sumber). \
-                     WAJIB terjemahkan SETIAP dialog ke Bahasa Indonesia alami (termasuk kata singkat 1 suku kata seperti '왜.' => 'Kenapa?', '자.' => 'Nah.', '응' => 'Iya.'). \
-                     Jika memang bukan dialog (nama kontak HP berdiri sendiri / papan jalan / kemasan / SFX latar), kembalikan tepat \"__SKIP__\"!\n\n{base_retry_prompt}"
+                    "PERBAIKAN QC BAHASA (WAJIB): Bubble berikut gagal diterjemahkan (kosong, masih mengandung huruf bahasa sumber, atau keliru di-skip). \
+                     WAJIB terjemahkan SETIAP dialog ke Bahasa Indonesia alami (termasuk ucapan singkat 1 suku kata seperti '왜.' => 'Kenapa?', '자.' => 'Nah.', '응' => 'Iya.', '뭐,' => '...Yah,', '짝!' => 'Kyaa!', dan kalimat dialog yang punya 1 huruf typo OCR seperti '처의' => '처음'). \
+                     DILARANG mengembalikan \"__SKIP__\" untuk dialog dalam balon bicara; kembalikan \"__SKIP__\" HANYA jika benar-benar nama kontak HP berdiri sendiri / papan jalan / kemasan / SFX latar!\n\n{base_retry_prompt}"
                 );
                 if let Ok((retry_map, retry_model)) = self
                     .request_with_fallback(
@@ -414,10 +428,18 @@ impl TranslationClient {
                 {
                     used_model = retry_model;
                     for (idx, id, src_text) in &retry_items {
+                        let is_enc = enclosed_hints
+                            .and_then(|m| m.get(id).copied())
+                            .unwrap_or(false);
+                        let avg_lh = group_avg_line_h(&groups[*idx]);
+                        let protected =
+                            is_protected_dialogue(src_text, groups[*idx].bbox.height, avg_lh, is_enc);
                         if let Some(raw_tl) = retry_map.get(id) {
                             if is_skip_sentinel(raw_tl) {
-                                groups[*idx].translation.clear();
-                                groups[*idx].is_sfx = true;
+                                if !protected {
+                                    groups[*idx].translation.clear();
+                                    groups[*idx].is_sfx = true;
+                                }
                             } else {
                                 let cleaned = postprocess_indonesian(raw_tl, memory);
                                 if !cleaned.is_empty() && !contains_source_cjk_script(&cleaned) {
@@ -504,9 +526,9 @@ impl TranslationClient {
             "Kamu adalah EDITOR BAHASA INDONESIA senior untuk Webtoon/Manhwa Ryukomik.\n\
              Tugasmu memoles draf terjemahan berikut agar:\n\
              1. Terasa 100% luwes, alami, dan hidup seperti percakapan pembaca Webtoon Indonesia — ubah kata kaku/baku jadi santai alami ('ponsel'->'HP', 'Sedang apa?'->'Lagi ngapain?', 'kerja paruh waktu'/'Alba'->'kerja part-time'/'shift', 'Sepertinya'->'Kayaknya', 'Sampai jumpa besok'->'Ketemu besok', 'dahi'->'jidat', 'Sesemarak ini'->'Semencolok/Semenawan ini').\n\
-             2. Perbaiki semua typo & ejaan KBBI ('jitikan'->'jitakan', 'merubah'->'mengubah', 'memperdulikan'->'memedulikan').\n\
+             2. Perbaiki semua typo & ejaan KBBI ('jitikan'->'jitakan', 'merubah'->'mengubah', 'memperdulikan'->'memedulikan'), dan pastikan 2 balon berurutan yang memecah 1 kata/seruan bersambung alami (misal `아잇 깜..` + `짝이야.!!` = `깜짝이야!!` -> `'Aduh, bikin...'` + `'kaget aja!!'`, BUKAN `'Bercanda!!'`).\n\
              3. JANGAN pernah mengubah nama karakter dari glosarium, JANGAN membalik makna, dan JANGAN menukar Kakak/Adik.\n\
-             4. Jika ada item yang ternyata BUKAN dialog (nama kontak berdiri sendiri di layar HP seperti '서아'/'김서아' saat menyimpan kontak, poster dinding, papan jalan/halte, kemasan snack, kredit pembuat, atau SFX latar di luar balon), ganti terjemahannya menjadi tepat \"__SKIP__\".\n\
+             4. Kembalikan \"__SKIP__\" HANYA jika item benar-benar BUKAN dialog (nama kontak berdiri sendiri di layar HP seperti '서아'/'김서아', poster dinding, papan jalan/halte, kemasan snack, kredit pembuat, atau SFX latar). DILARANG KERAS meng-skip kalimat dialog/pikiran asli walaupun ada 1 huruf typo OCR!\n\
              5. Jika draf sudah sangat alami, pertahankan apa adanya.\n\
              Glosarium wajib:\n{terms_block}\n\
              Balas HANYA JSON valid: {{\"translations\":[{{\"id\":\"...\",\"translation\":\"...\"}}]}}\n\n\
@@ -524,12 +546,21 @@ impl TranslationClient {
             .await?;
 
         let mut edited = 0usize;
-        for (idx, id, _, orig_draft, _) in candidates {
+        for (idx, id, src, orig_draft, is_enc) in candidates {
             if let Some(raw_polished) = polished_map.get(id) {
                 if is_skip_sentinel(raw_polished) {
-                    groups[*idx].translation.clear();
-                    groups[*idx].is_sfx = true;
-                    edited += 1;
+                    let avg_lh = group_avg_line_h(&groups[*idx]);
+                    if is_protected_dialogue(src, groups[*idx].bbox.height, avg_lh, *is_enc) {
+                        warn!(
+                            id = %id,
+                            src = %src,
+                            "Polish pass attempted to __SKIP__ protected dialogue; keeping draft"
+                        );
+                    } else {
+                        groups[*idx].translation.clear();
+                        groups[*idx].is_sfx = true;
+                        edited += 1;
+                    }
                 } else {
                     let cleaned = postprocess_indonesian(raw_polished, memory);
                     if !cleaned.is_empty() && !contains_source_cjk_script(&cleaned) {
@@ -894,23 +925,92 @@ pub fn is_skip_sentinel(raw: &str) -> bool {
     matches!(t.as_str(), "__SKIP__" | "[SKIP]" | "SKIP" | "(SKIP)")
 }
 
-/// Deterministic pre-filter for non-enclosed background artwork text (`is_enclosed == false`):
-/// Skips tiny background signs, transit/bus stop boards, packaging labels, creator credits,
-/// heavy numeric codes, and hand-drawn Korean SFX sitting outside speech bubbles so original
-/// artwork stays untouched instead of getting cluttered by machine-translated micro-labels.
-/// NEVER skips anything inside an enclosed speech bubble (`is_enclosed == true`).
+fn group_avg_line_h(g: &DialogueGroup) -> f32 {
+    if !g.region_bboxes.is_empty() {
+        g.region_bboxes.iter().map(|b| b.height).sum::<i32>() as f32 / g.region_bboxes.len() as f32
+    } else {
+        g.bbox.height as f32
+    }
+}
+
+/// Returns `true` when a group is clearly real comic dialogue/thought that MUST NOT be silently
+/// dropped if an LLM over-aggressively emits `"__SKIP__"` (e.g. a multi-word speech bubble with
+/// a 1-char OCR typo like `나 받기만 했지 주는 건 이번이 처의`, or a 1-syllable reply inside an
+/// enclosed speech bubble like `짝!`, `뭐,`, `왜.`, `자.`).
+/// Still allows `"__SKIP__"` for standalone phone contact names (`서아`, `김서아`), tiny shelf/sign
+/// labels, packaging, or decorative SFX outside speech bubbles.
+pub fn is_protected_dialogue(
+    text: &str,
+    bbox_h: i32,
+    avg_line_h: f32,
+    is_enclosed: bool,
+) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || should_skip_background_artwork(trimmed, bbox_h, avg_line_h, is_enclosed)
+    {
+        return false;
+    }
+    let has_dialogue_punct = trimmed
+        .chars()
+        .any(|c| matches!(c, '?' | '!' | ',' | '.' | '…' | '~'));
+    let substantive_chars = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
+    let word_count = trimmed.split_whitespace().count();
+
+    // Never protect tiny <= 20px micro-labels (cigarette warnings, shelf tags, small store signs)
+    if bbox_h <= 20 && avg_line_h <= 20.0 && !has_dialogue_punct {
+        return false;
+    }
+
+    // Never protect standalone 1-token short proper names / phone contact headers (`서아`, `김서아`, `KIM SEO-AH`)
+    // that have no sentence punctuation and no spaces (unless they carry dialogue punctuation like `짝!`, `뭐,`, `왜.`)
+    if word_count == 1 && substantive_chars <= 4 && !has_dialogue_punct {
+        return false;
+    }
+
+    // Enclosed speech bubbles with genuine dialogue height + punctuation or multi-word prose
+    if is_enclosed && avg_line_h >= 24.0 && (has_dialogue_punct || word_count >= 2 || substantive_chars >= 5)
+    {
+        return true;
+    }
+
+    // Multi-word tall dialogue/thought sentences (e.g. `나 받기만 했지 주는 건 이번이 처의` = 6 words, 19 chars, 40px)
+    // even if surface flood-fill missed enclosure on a connected multi-lobe bubble
+    if avg_line_h >= 24.0 && word_count >= 3 && substantive_chars >= 8 {
+        return true;
+    }
+
+    // Multi-line prose dialogue (e.g. 720px English speech bubbles with avg_line_h 18..22px, bbox_h >= 50)
+    if bbox_h >= 48 && word_count >= 4 && substantive_chars >= 16 {
+        return true;
+    }
+
+    false
+}
+
+/// Deterministic pre-filter for background artwork text:
+/// 1. Skips ultra-tiny micro-labels (`bbox_h <= 16 && avg_line_h <= 16.0`, no `?`/`!`) EVEN when
+///    enclosed in a tiny rectangular shelf/packaging box (e.g. `전자담`, `1544-9030`, `ECCE`).
+/// 2. For non-enclosed regions (`is_enclosed == false`), skips tiny background signs, transit/bus
+///    stop boards, packaging labels, creator credits, heavy numeric codes, and hand-drawn Korean
+///    SFX sitting outside speech bubbles — while NEVER skipping multi-line dialogue prose.
 pub fn should_skip_background_artwork(
     text: &str,
     bbox_h: i32,
     avg_line_h: f32,
     is_enclosed: bool,
 ) -> bool {
-    if is_enclosed {
-        return false;
-    }
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return true;
+    }
+    let has_dialogue_punct = trimmed.contains('?') || trimmed.contains('!');
+    // Ultra-tiny micro-labels inside shelf/packaging boxes (e.g. 11px `전자담`, 13px `1544-9030`, 10px `ECCE`)
+    // are never readable comic dialogue on standard 720px+ pages.
+    if bbox_h <= 16 && avg_line_h <= 16.0 && !has_dialogue_punct {
+        return true;
+    }
+    if is_enclosed {
+        return false;
     }
     let lc = trimmed.to_ascii_lowercase();
     let compact: String = trimmed
@@ -969,13 +1069,11 @@ pub fn should_skip_background_artwork(
         return true;
     }
 
-    // 4. Tiny micro-labels outside speech bubbles (e.g. background signs/posters with line height <= 24px)
-    //    Keep genuine floating dialogue/side-notes (which are >= 28px tall or carry `?` / `!` emphasis).
-    let has_dialogue_punct = trimmed.contains('?') || trimmed.contains('!');
-    if avg_line_h <= 24.0 && !has_dialogue_punct {
-        return true;
-    }
-    if bbox_h <= 26 && !has_dialogue_punct {
+    // 4. Single-line tiny micro-labels outside speech bubbles (e.g. background signs/labels with
+    //    bbox_h <= 26 & avg_line_h <= 22 & < 16 chars). Never skip multi-line 720px English
+    //    dialogue bubbles whose avg_line_h is 18..20px but bbox_h is 60..120px with full prose!
+    let substantive_chars = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
+    if bbox_h <= 26 && avg_line_h <= 22.0 && !has_dialogue_punct && substantive_chars < 16 {
         return true;
     }
 
@@ -1139,6 +1237,35 @@ mod tests {
         assert!(!should_skip_background_artwork("아 싫이", 72, 72.0, false));
         assert!(!should_skip_background_artwork("왜.", 51, 51.0, true));
         assert!(!should_skip_background_artwork("두근", 40, 40.0, true));
+        assert!(!should_skip_background_artwork("짝!", 58, 58.0, true));
+        assert!(!should_skip_background_artwork("뭐,", 54, 54.0, true));
+        assert!(!should_skip_background_artwork("나 받기만 했지 주는 건 이번이 처의", 108, 40.5, false));
+        // 720px multi-line English speech bubble MUST NEVER be skipped
+        assert!(!should_skip_background_artwork(
+            "I THINK THIS ONE'S HAPPENING RIGHT IN OUR NEIGHBORHOOD.",
+            68,
+            18.0,
+            false
+        ));
+
+        // Ultra-tiny shelf/packaging micro-labels (<= 16px) MUST be skipped even when enclosed
+        assert!(should_skip_background_artwork("전자담", 11, 11.0, true));
+        assert!(should_skip_background_artwork("1544-9030", 13, 13.0, true));
+        assert!(should_skip_background_artwork("ECCE", 10, 10.0, true));
+
+        // Protected dialogue guard: NEVER let LLM __SKIP__ wipe real dialogue bubbles
+        assert!(is_protected_dialogue("나 받기만 했지 주는 건 이번이 처의", 108, 40.5, false));
+        assert!(is_protected_dialogue("짝!", 58, 58.0, true));
+        assert!(is_protected_dialogue("뭐,", 54, 54.0, true));
+        assert!(is_protected_dialogue(
+            "I THINK THIS ONE'S HAPPENING RIGHT IN OUR NEIGHBORHOOD.",
+            68,
+            18.0,
+            false
+        ));
+        // Phone contact headers MUST remain skippable by LLM
+        assert!(!is_protected_dialogue("서아", 76, 76.0, false));
+        assert!(!is_protected_dialogue("김서아", 101, 101.0, true));
     }
 
     #[test]
