@@ -467,10 +467,103 @@ pub fn fit_text_in_bubble_contour(
     None
 }
 
+/// Minimum-raggedness balanced line breaker for a single paragraph of words (Knuth-Plass DP):
+/// Given greedy line count `target_k` (2..=8), finds the word partition into `target_k` lines
+/// that fits strictly within `max_width` while minimizing line-width variance and heavily penalizing
+/// lonely short orphan words on the final line. Gives comic bubbles clean pro oval/block balance!
+fn balance_wrapped_lines(
+    font: &FontArc,
+    scale: PxScale,
+    text: &str,
+    greedy_lines: Vec<String>,
+    max_width: f32,
+) -> Vec<String> {
+    if text.contains('\n') || greedy_lines.len() < 2 || greedy_lines.len() > 8 {
+        return greedy_lines;
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let n = words.len();
+    let k = greedy_lines.len();
+    if n <= k || n > 48 {
+        return greedy_lines;
+    }
+    let space_w = measure_line_width(font, scale, " ");
+    let word_w: Vec<f32> = words
+        .iter()
+        .map(|w| measure_line_width(font, scale, w))
+        .collect();
+    if word_w.iter().any(|&w| w > max_width) {
+        return greedy_lines;
+    }
+    let line_width = |i: usize, j: usize| -> f32 {
+        // words[i..j]
+        let sum: f32 = word_w[i..j].iter().sum();
+        sum + space_w * (j - i - 1) as f32
+    };
+    let total_w = line_width(0, n);
+    let ideal_w = (total_w / k as f32).min(max_width);
+
+    // dp[lines_used][end_word] = (best_cost, prev_start_word)
+    let inf = f32::INFINITY;
+    let mut dp = vec![vec![(inf, 0usize); n + 1]; k + 1];
+    dp[0][0] = (0.0, 0);
+
+    for l in 1..=k {
+        for end in l..=n {
+            for start in (l - 1)..end {
+                let prev_cost = dp[l - 1][start].0;
+                if !prev_cost.is_finite() {
+                    continue;
+                }
+                let lw = line_width(start, end);
+                if lw > max_width + 0.5 {
+                    continue;
+                }
+                // Diamond-friendly target: slightly narrower top/bottom lines on 3+ line bubbles,
+                // balanced width on 2-line bubbles, strong penalty against tiny 1-word orphan last line.
+                let target = if k >= 3 && (l == 1 || l == k) {
+                    ideal_w * 0.88
+                } else if k >= 3 {
+                    (ideal_w * 1.06).min(max_width)
+                } else {
+                    ideal_w
+                };
+                let diff = (lw - target) / max_width.max(1.0);
+                let mut penalty = diff * diff;
+                if l == k && (end - start) == 1 && lw < ideal_w * 0.48 {
+                    // Penalize lonely short orphan word on final line
+                    penalty += 0.35;
+                }
+                let cand = prev_cost + penalty;
+                if cand < dp[l][end].0 {
+                    dp[l][end] = (cand, start);
+                }
+            }
+        }
+    }
+
+    if !dp[k][n].0.is_finite() {
+        return greedy_lines;
+    }
+
+    let mut bounds = Vec::with_capacity(k);
+    let mut cur = n;
+    for l in (1..=k).rev() {
+        let start = dp[l][cur].1;
+        bounds.push((start, cur));
+        cur = start;
+    }
+    bounds.reverse();
+    bounds
+        .into_iter()
+        .map(|(s, e)| words[s..e].join(" "))
+        .collect()
+}
+
 /// Find the largest legible font size in `[min_font_size, max_font_size]` that fits inside
 /// `(avail_w, avail_h)`. Uses production **5% line spacing** (`max(1, round(size * 0.05))`).
-/// Pass 1 strictly avoids breaking/hyphenating words (e.g. keeps "KEHAKIMAN" whole);
-/// Pass 2 falls back to hyphenated wrapping only if no unhyphenated size fits.
+/// Pass 1 strictly avoids breaking/hyphenating words (e.g. keeps "KEHAKIMAN" whole) and applies
+/// balanced anti-orphan line breaks; Pass 2 falls back to hyphenated wrapping only if needed.
 pub fn fit_text_in_box(
     font: &FontArc,
     text: &str,
@@ -499,10 +592,15 @@ pub fn fit_text_in_box(
                     continue;
                 }
             }
-            let lines = wrap_text(font, scale, text, avail_w);
-            if lines.is_empty() {
+            let raw_lines = wrap_text(font, scale, text, avail_w);
+            if raw_lines.is_empty() {
                 continue;
             }
+            let lines = if !allow_hyphenation {
+                balance_wrapped_lines(font, scale, text, raw_lines, avail_w)
+            } else {
+                raw_lines
+            };
             let max_w = lines
                 .iter()
                 .map(|l| measure_line_width(font, scale, l))

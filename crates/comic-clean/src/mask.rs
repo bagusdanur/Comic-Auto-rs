@@ -181,8 +181,32 @@ pub fn build_glyph_mask_with_neural(
             // punctuation dashes) MUST be erased cleanly so zero black bars remain!
             let is_border_line =
                 is_elongated_line(cw, ch) && (touches_edge || cw >= 64 || ch >= 64);
+            // Compute average luminance of this component so bright white-outlined display headlines
+            // on artwork (e.g. `"THE WILD HORSE OF DISTRICT 0"`, 604x47px) are NEVER mistaken for
+            // dark curved bubble outlines!
+            let avg_comp_luma = if !comp.is_empty() {
+                let mut sum = 0.0f32;
+                let step = (comp.len() / 64).max(1);
+                let mut n_samp = 0usize;
+                for &(px, py) in comp.iter().step_by(step) {
+                    let gx = (work_box.x as usize + px) as u32;
+                    let gy = (work_box.y as usize + py) as u32;
+                    if gx < img.width() && gy < img.height() {
+                        let p = img.get_pixel(gx, gy);
+                        sum += rgb_luma([p[0], p[1], p[2]]);
+                        n_samp += 1;
+                    }
+                }
+                if n_samp > 0 { sum / n_samp as f32 } else { 0.0 }
+            } else {
+                0.0
+            };
             let is_thin_or_hollow = density < 0.34 || ch <= 10 || cw <= 10;
-            let is_curved_border = touches_edge
+            let is_dark_border_candidate =
+                (surface.safe_for_flat_fill || (!neural_only_artwork && avg_comp_luma < 105.0))
+                    && !( !surface.safe_for_flat_fill && ch >= 24 && cw >= 120 );
+            let is_curved_border = is_dark_border_candidate
+                && touches_edge
                 && is_thin_or_hollow
                 && (cw * 4 >= w * 3
                     || ch * 4 >= h * 3
@@ -239,7 +263,25 @@ pub fn build_glyph_mask_with_neural(
         }
     }
 
-    let count = dilated.iter().filter(|&&v| v > 0).count();
+    let mut count = dilated.iter().filter(|&&v| v > 0).count();
+    // Safety fallback for outlined display headlines on Artwork (`eligible_for_lama`):
+    // if connected-component filtering yielded an empty mask on a verified OCR box over artwork,
+    // mask the padded OCR sub-boxes directly so MI-GAN/LaMa cleanly removes the display text
+    // instead of abandoning it as `EMPTY_GLYPH_MASK`!
+    if count == 0 && surface.eligible_for_lama && !surface.is_enclosed && !region_bboxes.is_empty() {
+        for sub in region_bboxes {
+            let sx1 = (sub.x - 2 - work_box.x).clamp(0, work_box.width) as usize;
+            let sy1 = (sub.y - 2 - work_box.y).clamp(0, work_box.height) as usize;
+            let sx2 = (sub.right() + 2 - work_box.x).clamp(0, work_box.width) as usize;
+            let sy2 = (sub.bottom() + 2 - work_box.y).clamp(0, work_box.height) as usize;
+            for ly in sy1..sy2 {
+                for lx in sx1..sx2 {
+                    dilated[ly * w + lx] = 255;
+                }
+            }
+        }
+        count = dilated.iter().filter(|&&v| v > 0).count();
+    }
     (dilated, count)
 }
 
