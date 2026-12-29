@@ -355,8 +355,8 @@ pub fn fit_text_in_bubble_contour(
         return None;
     }
 
-    let pad_x = (max_span_w as f32 * 0.068).clamp(6.0, 16.0);
-    let pad_y = (span_h as f32 * 0.065).clamp(6.0, 16.0);
+    let pad_x = (max_span_w as f32 * 0.075).clamp(8.0, 18.0);
+    let pad_y = (span_h as f32 * 0.072).clamp(8.0, 18.0);
     let safe_y_min = first_y as f32 + pad_y;
     let safe_y_max = (last_y as f32 - pad_y).max(safe_y_min + 1.0);
     let usable_h = safe_y_max - safe_y_min;

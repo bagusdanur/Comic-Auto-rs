@@ -9,7 +9,10 @@ pub use memory::{
     is_valid_glossary_term, postprocess_indonesian,
 };
 pub use pronoun::{PronounPolicy, normalize_pronouns};
-pub use provider::{ChapterMemoryUpdate, ProviderKind, TranslationClient, TranslationRequestItem};
+pub use provider::{
+    ChapterMemoryUpdate, ProviderKind, TranslationClient, TranslationRequestItem,
+    contains_source_cjk_script, should_skip_tiny_sfx, translation_needs_retry,
+};
 pub use vision::{
     DEFAULT_VISION_MODEL, VisionSceneCrop, build_kinship_scene_crops, find_kinship_group_indices,
     has_kinship_trigger, parse_vision_hints_json,

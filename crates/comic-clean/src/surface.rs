@@ -32,6 +32,8 @@ pub fn analyze_surfaces(img: &RgbImage, groups: &[DialogueGroup]) -> SurfaceMap 
         regions.push(region);
     }
 
+    partition_shared_bubble_regions(groups, &mut regions);
+
     SurfaceMap {
         width: w,
         height: h,
@@ -45,11 +47,21 @@ fn classify_group_surface(img: &RgbImage, group: &DialogueGroup) -> SurfaceRegio
     let fill_rgb = sample_border_median_rgb(img, bbox);
     let fill_luma = rgb_luma(fill_rgb);
     let border_std = sample_border_luma_std(img, bbox);
+    let interior_white = sample_interior_white_fraction(img, bbox);
 
-    // Try enclosed light bubble flood-fill first
-    if fill_luma >= 188.0 && border_std <= 36.0 {
+    // Try enclosed light bubble flood-fill first.
+    // Note: when OCR bbox sits right against a black bubble border (e.g. diagonal hexagon tip
+    // or jagged shout spike), `border_std` exceeds 36 even though the bubble interior is pure white
+    // (`interior_white >= 0.48`). Always attempt bounded flood-fill in that case too!
+    if (fill_luma >= 188.0 && border_std <= 36.0) || interior_white >= 0.48 {
         if let Some((interior_bbox, mask)) = grow_enclosed_light_bubble(img, bbox) {
-            let is_gradient = border_std > 14.0 || fill_luma < 235.0;
+            let is_pure_white_interior = interior_white >= 0.55;
+            let is_gradient = !is_pure_white_interior && (border_std > 14.0 || fill_luma < 235.0);
+            let bubble_fill = if is_pure_white_interior {
+                [255, 255, 255]
+            } else {
+                fill_rgb
+            };
             return SurfaceRegion {
                 group_id: group.id.clone(),
                 kind: if is_gradient {
@@ -57,7 +69,7 @@ fn classify_group_surface(img: &RgbImage, group: &DialogueGroup) -> SurfaceRegio
                 } else {
                     SurfaceKind::FlatLightBubble
                 },
-                fill_rgb,
+                fill_rgb: bubble_fill,
                 is_dark: false,
                 is_enclosed: true,
                 safe_for_flat_fill: true,
@@ -90,7 +102,6 @@ fn classify_group_surface(img: &RgbImage, group: &DialogueGroup) -> SurfaceRegio
     // fraction so wide 1-line white-gutter narration touching a panel border on 1 edge does NOT
     // fall into LaMa!
     let ring_inliers = sample_border_inlier_fraction(img, bbox, fill_rgb, 28.0);
-    let interior_white = sample_interior_white_fraction(img, bbox);
     let ring_white = sample_border_inlier_fraction(img, bbox, [255, 255, 255], 36.0);
     let is_white_gutter_narration = interior_white >= 0.52 && ring_white >= 0.48;
     if border_std <= 14.0
@@ -144,8 +155,8 @@ fn classify_group_surface(img: &RgbImage, group: &DialogueGroup) -> SurfaceRegio
 ///    so `typeset_page` never hard-clips Indonesian text to the English word silhouette.
 fn grow_enclosed_light_bubble(img: &RgbImage, bbox: BBox) -> Option<(BBox, Vec<u8>)> {
     let (img_w, img_h) = img.dimensions();
-    let pad_x = (bbox.width).clamp(96, 220);
-    let pad_y = (bbox.height).clamp(110, 280);
+    let pad_x = (bbox.width * 2).clamp(280, 480);
+    let pad_y = (bbox.height * 3).clamp(320, 560);
     let crop_box = bbox.expand(pad_x, pad_y, img_w, img_h);
     let cw = crop_box.width as usize;
     let ch = crop_box.height as usize;
@@ -203,12 +214,18 @@ fn grow_enclosed_light_bubble(img: &RgbImage, bbox: BBox) -> Option<(BBox, Vec<u
     if !has_bubble_margin && (chosen_count as f64) < text_area * 1.45 {
         return None;
     }
-    if solidity < 0.42 {
+    // Diagonal connected double-bubbles have lower rectangular solidity (~0.35-0.45) than single ovals
+    let min_solidity = if tight_bbox.width >= bbox.width + 80 && tight_bbox.height >= bbox.height + 80 {
+        0.34
+    } else {
+        0.42
+    };
+    if solidity < min_solidity {
         return None;
     }
-    // Verify the hole-filled mask covers almost the entire OCR text bbox (prevents letter-shaped
-    // Swiss-cheese cutouts when hard_clip stencils typeset text onto a gray-vignette oval).
-    if mask_bbox_coverage(tight_bbox, &tight_mask, bbox) < 0.88 {
+    // Verify the hole-filled mask covers the bulk of the OCR text bbox (allows rectangular OCR
+    // corners to slightly clip diagonal/spiky bubble borders while still rejecting Swiss-cheese halos).
+    if mask_bbox_coverage(tight_bbox, &tight_mask, bbox) < 0.72 {
         return None;
     }
     Some((tight_bbox, tight_mask))
@@ -249,8 +266,8 @@ fn grow_enclosed_dark_bubble(
     seed_luma: f32,
 ) -> Option<(BBox, Vec<u8>)> {
     let (img_w, img_h) = img.dimensions();
-    let pad_x = (bbox.width).clamp(96, 220);
-    let pad_y = (bbox.height).clamp(110, 260);
+    let pad_x = (bbox.width * 2).clamp(280, 480);
+    let pad_y = (bbox.height * 3).clamp(320, 560);
     let crop_box = bbox.expand(pad_x, pad_y, img_w, img_h);
     if crop_box.width < 12 || crop_box.height < 12 {
         return None;
@@ -279,16 +296,20 @@ fn flood_fill_around_bbox<F>(
 where
     F: Fn(u8, u8, u8) -> bool,
 {
+    let (img_w, _img_h) = img.dimensions();
     let cw = crop_box.width as usize;
     let ch = crop_box.height as usize;
     let mut mask = vec![0u8; cw * ch];
     let mut queue = VecDeque::new();
 
-    // Seed from pixels inside and around `text_bbox` that satisfy `pred` (background pixels between letters)
-    let sx1 = (text_bbox.x - crop_box.x - 2).clamp(0, crop_box.width - 1) as usize;
-    let sy1 = (text_bbox.y - crop_box.y - 2).clamp(0, crop_box.height - 1) as usize;
-    let sx2 = (text_bbox.right() - crop_box.x + 2).clamp(0, crop_box.width - 1) as usize;
-    let sy2 = (text_bbox.bottom() - crop_box.y + 2).clamp(0, crop_box.height - 1) as usize;
+    // Seed from the inner 50% core of `text_bbox` first so rectangular corners that poke slightly
+    // past a diagonal/hexagonal/jagged bubble border NEVER seed outside into the panel background!
+    let inset_x = (text_bbox.width / 4).min(24);
+    let inset_y = (text_bbox.height / 4).min(18);
+    let sx1 = (text_bbox.x + inset_x - crop_box.x).clamp(0, crop_box.width - 1) as usize;
+    let sy1 = (text_bbox.y + inset_y - crop_box.y).clamp(0, crop_box.height - 1) as usize;
+    let sx2 = (text_bbox.right() - inset_x - crop_box.x).clamp(sx1 as i32, crop_box.width - 1) as usize;
+    let sy2 = (text_bbox.bottom() - inset_y - crop_box.y).clamp(sy1 as i32, crop_box.height - 1) as usize;
 
     for ly in sy1..=sy2 {
         for lx in sx1..=sx2 {
@@ -302,13 +323,50 @@ where
             }
         }
     }
+    // Fallback if a solid thick glyph covered the entire inner core
+    if queue.is_empty() {
+        let fx1 = (text_bbox.x - crop_box.x).clamp(0, crop_box.width - 1) as usize;
+        let fy1 = (text_bbox.y - crop_box.y).clamp(0, crop_box.height - 1) as usize;
+        let fx2 = (text_bbox.right() - crop_box.x).clamp(fx1 as i32, crop_box.width - 1) as usize;
+        let fy2 = (text_bbox.bottom() - crop_box.y).clamp(fy1 as i32, crop_box.height - 1) as usize;
+        for ly in fy1..=fy2 {
+            for lx in fx1..=fx2 {
+                let px =
+                    img.get_pixel(crop_box.x as u32 + lx as u32, crop_box.y as u32 + ly as u32);
+                if pred(px[0], px[1], px[2]) {
+                    let idx = ly * cw + lx;
+                    if mask[idx] == 0 {
+                        mask[idx] = 255;
+                        queue.push_back((lx, ly));
+                    }
+                }
+            }
+        }
+    }
 
     let mut count = queue.len();
-    let mut touches_edge = false;
+    let mut leaked_top_bot = false;
+    let mut touched_left = false;
+    let mut touched_right = false;
+    let mut leaked_interior_x = false;
 
     while let Some((cx, cy)) = queue.pop_front() {
-        if cx == 0 || cy == 0 || cx + 1 == cw || cy + 1 == ch {
-            touches_edge = true;
+        if cy == 0 || cy + 1 == ch {
+            leaked_top_bot = true;
+        }
+        if cx == 0 {
+            if crop_box.x == 0 {
+                touched_left = true;
+            } else {
+                leaked_interior_x = true;
+            }
+        }
+        if cx + 1 == cw {
+            if crop_box.right() as u32 >= img_w {
+                touched_right = true;
+            } else {
+                leaked_interior_x = true;
+            }
         }
         for (nx, ny) in [
             (cx.wrapping_sub(1), cy),
@@ -330,6 +388,10 @@ where
             }
         }
     }
+
+    // Allow a speech bubble that is naturally clipped by ONE side edge of the panel (`x==0` XOR `x==img_w-1`),
+    // while still rejecting full-width white gutters (which touch BOTH left & right) or vertical/crop-window leaks!
+    let touches_edge = leaked_top_bot || leaked_interior_x || (touched_left && touched_right);
 
     // Fill interior holes (where the dark/light text glyphs sat inside the bubble!)
     // Any pixel NOT reachable from crop outer border in the inverted mask belongs to the bubble interior.
@@ -545,6 +607,222 @@ fn sample_interior_white_fraction(img: &RgbImage, bbox: BBox) -> f32 {
     white as f32 / total as f32
 }
 
+fn boxes_overlap(a: BBox, b: BBox) -> bool {
+    let ix1 = a.x.max(b.x);
+    let iy1 = a.y.max(b.y);
+    let ix2 = a.right().min(b.right());
+    let iy2 = a.bottom().min(b.bottom());
+    ix2 > ix1 && iy2 > iy1
+}
+
+/// Squared Euclidean distance from point `(px, py)` to the closest point inside/on `bbox`
+/// (0.0 if `(px, py)` lies inside `bbox`).
+fn dist_to_bbox(px: i32, py: i32, b: BBox) -> f32 {
+    let dx = if px < b.x {
+        (b.x - px) as f32
+    } else if px >= b.right() {
+        (px - b.right() + 1) as f32
+    } else {
+        0.0
+    };
+    let dy = if py < b.y {
+        (b.y - py) as f32
+    } else if py >= b.bottom() {
+        (py - b.bottom() + 1) as f32
+    } else {
+        0.0
+    };
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Keep only the connected component(s) of `mask` reachable from active pixels inside `seed_bbox`
+/// so carving or partitioning never leaves detached stray islands on the far side of a sibling.
+fn keep_component_touching_bbox(mask_bbox: BBox, mask: &mut [u8], seed_bbox: BBox) {
+    let mw = mask_bbox.width.max(0) as usize;
+    let mh = mask_bbox.height.max(0) as usize;
+    if mw == 0 || mh == 0 || mask.len() != mw * mh {
+        return;
+    }
+    let sx1 = (seed_bbox.x - mask_bbox.x).clamp(0, mw as i32 - 1) as usize;
+    let sy1 = (seed_bbox.y - mask_bbox.y).clamp(0, mh as i32 - 1) as usize;
+    let sx2 = (seed_bbox.right() - 1 - mask_bbox.x).clamp(0, mw as i32 - 1) as usize;
+    let sy2 = (seed_bbox.bottom() - 1 - mask_bbox.y).clamp(0, mh as i32 - 1) as usize;
+    let mut visited = vec![false; mw * mh];
+    let mut queue = VecDeque::new();
+    for y in sy1..=sy2 {
+        for x in sx1..=sx2 {
+            let idx = y * mw + x;
+            if mask[idx] > 0 && !visited[idx] {
+                visited[idx] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+    if queue.is_empty() {
+        return;
+    }
+    while let Some((cx, cy)) = queue.pop_front() {
+        for (nx, ny) in [
+            (cx.wrapping_sub(1), cy),
+            (cx + 1, cy),
+            (cx, cy.wrapping_sub(1)),
+            (cx, cy + 1),
+        ] {
+            if nx < mw && ny < mh {
+                let nidx = ny * mw + nx;
+                if mask[nidx] > 0 && !visited[nidx] {
+                    visited[nidx] = true;
+                    queue.push_back((nx, ny));
+                }
+            }
+        }
+    }
+    for i in 0..(mw * mh) {
+        if !visited[i] {
+            mask[i] = 0;
+        }
+    }
+}
+
+/// Prevent sibling dialogue groups sharing a connected double-bubble (or a multi-paragraph bubble,
+/// or a side-note sitting inside another bubble's interior) from overlapping when typeset:
+/// 1. When two or more enclosed regions share overlapping `interior_mask`s (e.g. connected double
+///    bubbles or 2-paragraph hexagonal bubbles), partition pixels by nearest distance to each
+///    group's OCR `bbox` with a 6px clearance gap along the Voronoi boundary.
+/// 2. When a non-enclosed sibling group sits inside an enclosed region's `interior_bbox`
+///    (e.g. `Hahaha` sitting above `Makanya...` inside the same oval), carve the sibling's
+///    expanded box out of the enclosed mask so typeset lines never collide.
+fn partition_shared_bubble_regions(groups: &[DialogueGroup], regions: &mut [SurfaceRegion]) {
+    let n = groups.len().min(regions.len());
+    if n < 2 {
+        return;
+    }
+
+    // Snapshot original enclosed masks so partitioning is symmetric across sibling pairs
+    let orig_masks: Vec<Option<(BBox, Vec<u8>)>> = regions[..n]
+        .iter()
+        .map(|r| {
+            if r.is_enclosed {
+                r.interior_mask.as_ref().map(|m| (r.interior_bbox, m.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    for i in 0..n {
+        if groups[i].is_promo {
+            continue;
+        }
+        let Some((ib, mut mask)) = orig_masks[i].clone() else {
+            continue;
+        };
+        let mw = ib.width.max(0) as usize;
+        let mh = ib.height.max(0) as usize;
+        if mw == 0 || mh == 0 || mask.len() != mw * mh {
+            continue;
+        }
+
+        // Collect all other non-promo groups whose enclosed mask or bbox overlaps `ib`
+        let mut enclosed_siblings: Vec<BBox> = Vec::new();
+        let mut unenclosed_siblings: Vec<BBox> = Vec::new();
+        for j in 0..n {
+            if i == j || groups[j].is_promo {
+                continue;
+            }
+            if let Some((jb, _)) = &orig_masks[j] {
+                if boxes_overlap(ib, *jb) {
+                    enclosed_siblings.push(groups[j].bbox);
+                }
+            } else {
+                let expanded_sib = BBox::new(
+                    groups[j].bbox.x - 8,
+                    groups[j].bbox.y - 8,
+                    groups[j].bbox.width + 16,
+                    groups[j].bbox.height + 16,
+                );
+                if boxes_overlap(ib, expanded_sib) && !boxes_overlap(groups[i].bbox, groups[j].bbox) {
+                    unenclosed_siblings.push(groups[j].bbox);
+                }
+            }
+        }
+
+        if enclosed_siblings.is_empty() && unenclosed_siblings.is_empty() {
+            continue;
+        }
+
+        let mut modified = false;
+        let self_bbox = groups[i].bbox;
+
+        // Pass 1: Voronoi partition against enclosed siblings (with 3px half-gap -> 6px total gap)
+        if !enclosed_siblings.is_empty() {
+            for ly in 0..mh {
+                let gy = ib.y + ly as i32;
+                for lx in 0..mw {
+                    let idx = ly * mw + lx;
+                    if mask[idx] == 0 {
+                        continue;
+                    }
+                    let gx = ib.x + lx as i32;
+                    let d_self = dist_to_bbox(gx, gy, self_bbox);
+                    let mut closer_to_sibling = false;
+                    for sb in &enclosed_siblings {
+                        let d_other = dist_to_bbox(gx, gy, *sb);
+                        if d_other < d_self + 3.0 && d_self > 0.0 {
+                            closer_to_sibling = true;
+                            break;
+                        }
+                    }
+                    if closer_to_sibling {
+                        mask[idx] = 0;
+                        modified = true;
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Carve out non-enclosed siblings (+10px X, +8px Y clearance).
+        // When a sibling sits strictly above or below `self_bbox` with horizontal overlap
+        // (e.g. `Hahaha` sitting above `Makanya...` inside the same bubble), trim the full
+        // horizontal band above/below the sibling so no top/bottom "horns" pull typeset lines into it.
+        for sb in &unenclosed_siblings {
+            let horiz_overlap =
+                sb.right().min(self_bbox.right()) > sb.x.max(self_bbox.x);
+            let (cx1, cy1, cx2, cy2) = if horiz_overlap && sb.bottom() <= self_bbox.y + 4 {
+                (0usize, 0usize, mw, (sb.bottom() + 8 - ib.y).clamp(0, mh as i32) as usize)
+            } else if horiz_overlap && sb.y >= self_bbox.bottom() - 4 {
+                (0usize, (sb.y - 8 - ib.y).clamp(0, mh as i32) as usize, mw, mh)
+            } else {
+                (
+                    (sb.x - 10 - ib.x).clamp(0, mw as i32) as usize,
+                    (sb.y - 8 - ib.y).clamp(0, mh as i32) as usize,
+                    (sb.right() + 10 - ib.x).clamp(0, mw as i32) as usize,
+                    (sb.bottom() + 8 - ib.y).clamp(0, mh as i32) as usize,
+                )
+            };
+            for ly in cy1..cy2 {
+                for lx in cx1..cx2 {
+                    let idx = ly * mw + lx;
+                    if mask[idx] > 0 {
+                        mask[idx] = 0;
+                        modified = true;
+                    }
+                }
+            }
+        }
+
+        if modified {
+            keep_component_touching_bbox(ib, &mut mask, self_bbox);
+            if let Some((tight_bbox, tight_mask)) = crop_mask_to_tight_bbox(ib, &mask) {
+                if mask_bbox_coverage(tight_bbox, &tight_mask, self_bbox) >= 0.55 {
+                    regions[i].interior_bbox = tight_bbox;
+                    regions[i].interior_mask = Some(tight_mask);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -686,5 +964,106 @@ mod tests {
         assert_eq!(map.regions[0].kind, SurfaceKind::FlatLightBubble);
         assert!(map.regions[0].safe_for_flat_fill);
         assert!(!map.regions[0].eligible_for_lama);
+    }
+
+    #[test]
+    fn partitions_double_bubble_lobes_without_overlap() {
+        // Two connected circular white lobes on a dark background (classic double-bubble)
+        let mut img = RgbImage::from_pixel(520, 420, Rgb([70, 70, 80]));
+        for y in 0..420i32 {
+            for x in 0..520i32 {
+                let d1 = ((x - 160) * (x - 160) + (y - 140) * (y - 140)) as f32;
+                let d2 = ((x - 340) * (x - 340) + (y - 260) * (y - 260)) as f32;
+                let in_lobe1 = d1 <= 110.0 * 110.0;
+                let in_lobe2 = d2 <= 115.0 * 115.0;
+                let in_neck = x >= 200 && x <= 300 && y >= 170 && y <= 230;
+                if in_lobe1 || in_lobe2 || in_neck {
+                    img.put_pixel(x as u32, y as u32, Rgb([252, 252, 252]));
+                }
+            }
+        }
+        let g1 = DialogueGroup {
+            id: "b1".into(),
+            text: "MIDDLE SCHOOLERS!".into(),
+            translation: "ANAK SMP!".into(),
+            bbox: BBox::new(105, 110, 110, 60),
+            region_ids: vec!["r1".into()],
+            region_bboxes: vec![BBox::new(105, 110, 110, 60)],
+            confidence: 0.98,
+            is_promo: false,
+            is_sfx: false,
+        };
+        let g2 = DialogueGroup {
+            id: "b2".into(),
+            text: "WHOSE KID ARE YOU?!".into(),
+            translation: "KAMU ANAK SIAPA?!".into(),
+            bbox: BBox::new(280, 230, 120, 65),
+            region_ids: vec!["r2".into()],
+            region_bboxes: vec![BBox::new(280, 230, 120, 65)],
+            confidence: 0.98,
+            is_promo: false,
+            is_sfx: false,
+        };
+        let map = analyze_surfaces(&img, &[g1, g2]);
+        assert!(map.regions[0].is_enclosed);
+        assert!(map.regions[1].is_enclosed);
+        // Lobe 1's partitioned interior must NOT reach into lobe 2's text box, and vice versa
+        assert!(!boxes_overlap(map.regions[0].interior_bbox, BBox::new(280, 230, 120, 65)));
+        assert!(!boxes_overlap(map.regions[1].interior_bbox, BBox::new(105, 110, 110, 60)));
+    }
+
+    #[test]
+    fn carves_non_enclosed_sibling_out_of_enclosed_bubble() {
+        // Large oval bubble with main text at bottom and a non-enclosed laugh SFX at top edge
+        let mut img = RgbImage::from_pixel(360, 360, Rgb([80, 80, 80]));
+        for y in 30..330 {
+            for x in 40..320 {
+                img.put_pixel(x, y, Rgb([250, 250, 250]));
+            }
+        }
+        let g_sfx = DialogueGroup {
+            id: "b-sfx".into(),
+            text: "Hahaha".into(),
+            translation: "Hahaha".into(),
+            bbox: BBox::new(120, 45, 90, 28),
+            region_ids: vec!["r1".into()],
+            region_bboxes: vec![BBox::new(120, 45, 90, 28)],
+            confidence: 0.95,
+            is_promo: false,
+            is_sfx: false,
+        };
+        let g_main = DialogueGroup {
+            id: "b-main".into(),
+            text: "Makanya dia nggak bilang.".into(),
+            translation: "Makanya dia nggak bilang.".into(),
+            bbox: BBox::new(80, 120, 190, 140),
+            region_ids: vec!["r2".into()],
+            region_bboxes: vec![BBox::new(80, 120, 190, 140)],
+            confidence: 0.98,
+            is_promo: false,
+            is_sfx: false,
+        };
+        let mut regions = vec![
+            SurfaceRegion {
+                group_id: "b-sfx".into(),
+                kind: SurfaceKind::FlatLightBubble,
+                fill_rgb: [250, 250, 250],
+                is_dark: false,
+                is_enclosed: false,
+                safe_for_flat_fill: true,
+                eligible_for_lama: false,
+                interior_bbox: g_sfx.bbox.expand(6, 6, 360, 360),
+                interior_mask: None,
+            },
+            classify_group_surface(&img, &g_main),
+        ];
+        partition_shared_bubble_regions(&[g_sfx.clone(), g_main], &mut regions);
+        assert!(regions[1].is_enclosed);
+        // Main bubble's interior mask must now start BELOW g_sfx's bottom + clearance (45 + 28 + 8 = 81)
+        assert!(
+            regions[1].interior_bbox.y >= 73,
+            "expected carved top y >= 73, got {}",
+            regions[1].interior_bbox.y
+        );
     }
 }

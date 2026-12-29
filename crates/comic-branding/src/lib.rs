@@ -4,10 +4,10 @@ pub mod logo_stamp;
 pub mod template;
 
 pub use credits::{
-    BrandingReplaceReport, CreditCardBands, PillInpaintFn, apply_full_page_branding,
-    apply_full_page_branding_with_inpaint, confirmed_credit, detect_credit_card_bands,
-    erase_scanlator_pills, is_promo_only_page, replace_scanlator_branding,
-    replace_scanlator_branding_with_inpaint,
+    BrandingReplaceReport, CreditCardBands, PillInpaintFn, append_ryukomik_outro_banner,
+    apply_full_page_branding, apply_full_page_branding_with_inpaint, confirmed_credit,
+    detect_credit_card_bands, erase_scanlator_pills, is_promo_only_page,
+    replace_scanlator_branding, replace_scanlator_branding_with_inpaint,
 };
 pub use export::{
     PageCrop, build_chapter_webp_archive, export_single_page_download, render_preview_jpeg,

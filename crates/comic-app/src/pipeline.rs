@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow};
 use comic_branding::{
     LogoStampConfig, PageCrop, apply_full_page_branding_with_inpaint, build_chapter_webp_archive,
-    detect_credit_card_bands, is_promo_only_page, stamp_logo_in_memory, validate_quality_v2,
+    detect_credit_card_bands, is_promo_only_page, validate_quality_v2,
 };
 use comic_clean::{CleanEngine, CleanEngineConfig, InpaintBackend, analyze_surfaces};
 use comic_core::{
@@ -543,14 +543,15 @@ impl PipelineRuntime {
         // Keep cleaned.png and Bubble Editor coordinates aligned when top/bottom raw credit cards were cropped off.
         let out_w = typeset_img.width();
         let out_h = typeset_img.height();
+        let clean_h = h.saturating_sub(brand_report.crop_top.saturating_add(brand_report.crop_bottom));
         if brand_report.crop_top > 0 || brand_report.crop_bottom > 0 {
             let crop_top = brand_report.crop_top;
             let cropped_clean =
-                image::imageops::crop_imm(&cleaned_img, 0, crop_top, out_w, out_h).to_image();
+                image::imageops::crop_imm(&cleaned_img, 0, crop_top, out_w, clean_h).to_image();
             cropped_clean.save(page_meta_dir.join("cleaned.png"))?;
 
             let top_i = crop_top as i32;
-            let end_i = (crop_top + out_h) as i32;
+            let end_i = (crop_top + clean_h) as i32;
             groups.retain_mut(|g| {
                 if g.bbox.bottom() <= top_i || g.bbox.y >= end_i {
                     return false;
@@ -568,6 +569,11 @@ impl PipelineRuntime {
                 r.bbox.y -= top_i;
                 true
             });
+        }
+        if brand_report.crop_top > 0
+            || brand_report.crop_bottom > 0
+            || brand_report.banner_appended_height > 0
+        {
             typeset_report.output_dimensions = [out_w, out_h];
         }
         std::fs::write(
@@ -579,7 +585,7 @@ impl PipelineRuntime {
         let t0 = Instant::now();
         let expected_dims = [
             w,
-            h.saturating_sub(brand_report.crop_top.saturating_add(brand_report.crop_bottom)),
+            clean_h.saturating_add(brand_report.banner_appended_height),
         ];
         let qc = validate_quality_v2(
             expected_dims,
@@ -608,6 +614,14 @@ impl PipelineRuntime {
             .filter(|r| r.status == "NEEDS_REVIEW")
             .map(|r| r.id.clone())
             .collect();
+        for g in &groups {
+            if !g.is_promo
+                && !comic_translate::should_skip_tiny_sfx(&g.text, g.is_sfx)
+                && comic_translate::contains_source_cjk_script(&g.translation)
+            {
+                review_ids.push(format!("{}:SOURCE_SCRIPT_REMAINING", g.id));
+            }
+        }
         if qc.status != "PASS" {
             for r in &qc.review_reasons {
                 review_ids.push(format!("quality:{r}"));
@@ -1102,7 +1116,10 @@ impl PipelineRuntime {
                     },
                 );
             }
-            let _ = stamp_logo_in_memory(&mut img, &logo_cfg);
+            if idx + 1 == pages.len() && logo_cfg.enabled {
+                let banner_path = self.cfg.root_dir.join("assets/branding/banner.png");
+                let _ = comic_branding::credits::append_ryukomik_outro_banner(&mut img, &banner_path);
+            }
 
             let stem = src
                 .file_stem()

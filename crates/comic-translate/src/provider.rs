@@ -297,12 +297,63 @@ impl TranslationClient {
             used_model = model_used;
 
             let mut new_pairs = Vec::new();
+            let mut retry_items: Vec<(usize, String, String)> = Vec::new();
             for (idx, id, src_text) in chunk {
                 if let Some(raw_tl) = translated_map.get(id) {
                     let cleaned = postprocess_indonesian(raw_tl, memory);
                     if !cleaned.is_empty() {
-                        groups[*idx].translation = cleaned.clone();
-                        new_pairs.push((src_text.clone(), cleaned));
+                        groups[*idx].translation = cleaned;
+                    }
+                }
+                if translation_needs_retry(src_text, &groups[*idx].translation) {
+                    retry_items.push((*idx, id.clone(), src_text.clone()));
+                } else if !groups[*idx].translation.is_empty() {
+                    new_pairs.push((src_text.clone(), groups[*idx].translation.clone()));
+                }
+            }
+
+            if !retry_items.is_empty() {
+                warn!(
+                    count = retry_items.len(),
+                    ids = ?retry_items.iter().map(|(_, id, _)| id.as_str()).collect::<Vec<_>>(),
+                    "Post-translation QC detected empty/untranslated bubbles; retrying once"
+                );
+                let retry_payload: Vec<(String, String)> = retry_items
+                    .iter()
+                    .map(|(_, id, text)| (id.clone(), text.clone()))
+                    .collect();
+                let base_retry_prompt = crate::memory::build_translation_prompt_with_vision_and_lang(
+                    &retry_payload,
+                    glossary,
+                    memory,
+                    chapter_context,
+                    chapter_label,
+                    vision_hints,
+                    source_language,
+                );
+                let retry_prompt = format!(
+                    "PERBAIKAN QC BAHASA (WAJIB): Bubble berikut gagal diterjemahkan (kosong atau masih mengandung huruf bahasa sumber). \
+                     WAJIB terjemahkan SETIAP id ke Bahasa Indonesia alami (termasuk kata singkat 1 suku kata seperti '왜.' => 'Kenapa.', '자.' => 'Nah.'/'Ayo.', '응' => 'Iya.'). \
+                     DILARANG keras mengosongkan terjemahan atau menyisakan huruf Korea/Jepang/Mandarin!\n\n{base_retry_prompt}"
+                );
+                if let Ok((retry_map, retry_model)) = self
+                    .request_with_fallback(
+                        provider,
+                        model_override,
+                        fallback_models_override,
+                        &retry_prompt,
+                    )
+                    .await
+                {
+                    used_model = retry_model;
+                    for (idx, id, src_text) in &retry_items {
+                        if let Some(raw_tl) = retry_map.get(id) {
+                            let cleaned = postprocess_indonesian(raw_tl, memory);
+                            if !cleaned.is_empty() && !contains_source_cjk_script(&cleaned) {
+                                groups[*idx].translation = cleaned.clone();
+                                new_pairs.push((src_text.clone(), cleaned));
+                            }
+                        }
                     }
                 }
             }
@@ -344,7 +395,7 @@ impl TranslationClient {
              Relasi yang sudah ada (jangan dibalik): {existing_rels}\n\n\
              Dari dialog chapter berikut, ekstrak secara akurat:\n\
              1. `summary`: ringkasan 1-2 kalimat bahasa Indonesia tentang kejadian penting di chapter ini.\n\
-             2. `terminology`: objek JSON `{{\"Istilah/Nama Asli\": \"Terjemahan Baku\"}}` HANYA untuk nama karakter utama, jurus, sekte, atau tempat penting dalam cerita ini (maks 8). DILARANG memasukkan watermark/domain scanlator (seperti RINKO, OTL.moe, MistScans, ThunderScans), judul promo komik lain di banner, SFX, atau teks OCR acak/typo.\n\
+             2. `terminology`: objek JSON `{{\"Istilah/Nama Asli\": \"Terjemahan Baku\"}}` HANYA untuk nama karakter utama (sertakan bentuk aksara asli jika RAW Korea/Jepang/China, misal `{{\"주인\": \"Ju-in\", \"서주인\": \"Seo Ju-in\", \"김서아\": \"Kim Seo-ah\"}}`), jurus, sekte, atau tempat penting dalam cerita ini (maks 8). DILARANG memasukkan watermark/domain scanlator (seperti RINKO, NYXSCANS, OTL.moe, MistScans, ThunderScans), judul promo komik lain, SFX, atau teks OCR typo/rusak.\n\
              3. `relationships`: array objek `{{\"speaker\":\"...\",\"target\":\"...\",\"relation\":\"kakak laki-laki/adik perempuan/senior/guru/dll\",\"call_as\":\"Kak/Adik/Tuan/Senior\",\"self_pronoun\":\"aku/saya\",\"target_pronoun\":\"kau/Kakak\",\"notes\":\"...\"}}` HANYA jika hubungan kakak/adik/senioritas jelas terbukti dari dialog (jangan menebak!).\n\
              Balas HANYA JSON valid: {{\"summary\":\"...\",\"terminology\":{{}},\"relationships\":[]}}\n\n\
              Dialog:\n{lines}"
@@ -660,10 +711,47 @@ fn parse_memory_update_json(raw: &str) -> Result<ChapterMemoryUpdate> {
     Ok(parsed)
 }
 
+/// Returns `true` if `text` contains Korean Hangul, Japanese Kana, or CJK Hanzi/Kanji characters.
+pub fn contains_source_cjk_script(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c as u32,
+            0xAC00..=0xD7A3 // Hangul Syllables
+                | 0x3130..=0x318F // Hangul Compatibility Jamo
+                | 0x3040..=0x30FF // Hiragana & Katakana
+                | 0x4E00..=0x9FFF // CJK Unified Ideographs (Hanzi / Kanji)
+        )
+    })
+}
+
+/// Post-translation QC check: returns `true` when a translatable dialogue bubble returned empty,
+/// still contains source Korean/Japanese/Chinese script, or echoed a multi-word English sentence
+/// verbatim without translating it to Indonesian.
+pub fn translation_needs_retry(src: &str, tl: &str) -> bool {
+    let t = tl.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if contains_source_cjk_script(t) {
+        return true;
+    }
+    let s = src.trim();
+    if s.len() >= 12 && s.eq_ignore_ascii_case(t) {
+        let alpha_words = s
+            .split_whitespace()
+            .filter(|w| w.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2)
+            .count();
+        if alpha_words >= 3 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Decide whether a short OCR fragment is pure tiny SFX / UI micro-label that should be skipped
 /// BEFORE calling the LLM (saving tokens & latency while keeping original artwork intact).
-/// Always preserves real short dialogue words (NO, YES, WHY, HUH, OH, AH, OK, HEY, ME, GO, etc.)
-/// and anything containing `?`.
+/// Always preserves real short dialogue words (including 1-syllable Korean Hangul like `왜.`, `자.`,
+/// `뭐`, `응`, `네`, 1-char Hanzi like `走`, `不`, English NO/YES/WHY/HUH/etc.) and anything with `?`.
 pub fn should_skip_tiny_sfx(text: &str, is_sfx: bool) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -680,9 +768,17 @@ pub fn should_skip_tiny_sfx(text: &str, is_sfx: bool) -> bool {
     if alnum.chars().all(|c| c.is_ascii_digit()) {
         return true;
     }
-    // Single stray character (except rare CJK kanji dialogue handled below; single ASCII letter/kana is noise)
     let char_len = alnum.chars().count();
-    if char_len <= 1 {
+    let has_hangul_or_han = alnum.chars().any(|c| {
+        matches!(
+            c as u32,
+            0xAC00..=0xD7A3 // Hangul Syllables (e.g. 왜, 자, 뭐, 응, 네, 아)
+                | 0x4E00..=0x9FFF // CJK Hanzi / Kanji (e.g. 走, 停, 不, 嗯)
+        )
+    });
+    // Single stray ASCII letter / Kana is noise, EXCEPT 1-syllable Korean Hangul & CJK Hanzi
+    // which are real dialogue words (`왜.`, `자.`, `뭐`, `응`, `네`, `走`, `不`)!
+    if char_len <= 1 && !has_hangul_or_han {
         return true;
     }
     // Short pure Japanese Kana SFX (<= 5 chars, no Kanji/Latin, e.g. ドキ, ザッ, ゴゴゴ, ドン)
@@ -738,9 +834,29 @@ mod tests {
         assert!(should_skip_tiny_sfx("OFe", true));
         assert!(should_skip_tiny_sfx("ドキッ", false));
         assert!(should_skip_tiny_sfx("7 7", true));
+        assert!(should_skip_tiny_sfx("x", false));
         assert!(!should_skip_tiny_sfx("NO!", true));
         assert!(!should_skip_tiny_sfx("WHY?", true));
         assert!(!should_skip_tiny_sfx("Huff??", false));
         assert!(!should_skip_tiny_sfx("WAIT!", false));
+        // 1-syllable Korean & CJK dialogue MUST NEVER be skipped
+        assert!(!should_skip_tiny_sfx("왜.", false));
+        assert!(!should_skip_tiny_sfx("자.", false));
+        assert!(!should_skip_tiny_sfx("응", false));
+        assert!(!should_skip_tiny_sfx("네.", false));
+        assert!(!should_skip_tiny_sfx("走", false));
+    }
+
+    #[test]
+    fn post_translation_qc_detects_empty_and_residual_source_script() {
+        assert!(translation_needs_retry("왜.", ""));
+        assert!(translation_needs_retry("왜.", "왜."));
+        assert!(translation_needs_retry("자.", "Nah 자."));
+        assert!(!translation_needs_retry("왜.", "Kenapa."));
+        assert!(translation_needs_retry(
+            "HOW ARE YOU DOING TODAY?",
+            "HOW ARE YOU DOING TODAY?"
+        ));
+        assert!(!translation_needs_retry("KIM SEO-AH", "KIM SEO-AH"));
     }
 }

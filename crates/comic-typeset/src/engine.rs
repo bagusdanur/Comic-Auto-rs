@@ -195,12 +195,12 @@ impl TypesetEngine {
                 BBox::new(
                     ib.x + pad_x,
                     ib.y + pad_y,
-                    (ib.width - pad_x * 2).max(group.bbox.width),
-                    (ib.height - pad_y * 2).max(group.bbox.height),
+                    (ib.width - pad_x * 2).max(group.bbox.width.min(ib.width)),
+                    (ib.height - pad_y * 2).max(group.bbox.height.min(ib.height)),
                 )
                 .clamp(w, h)
             } else {
-                group.bbox.expand(18, 12, w, h)
+                safe_unenclosed_layout_box(reference, group, groups, surface)
             };
 
             // Estimate source line height for min_scale_ratio floor (cap at 38px so a tall
@@ -291,12 +291,12 @@ impl TypesetEngine {
             } else {
                 layout_box
             };
-            let clip_mask = if self.cfg.hard_clip && surface.is_enclosed {
-                surface.interior_mask.as_deref().filter(|m| {
+            let eroded_clip_owned: Option<Vec<u8>> = if self.cfg.hard_clip && surface.is_enclosed {
+                surface.interior_mask.as_deref().and_then(|m| {
                     let mw = surface.interior_bbox.width.max(1) as usize;
                     let mh = surface.interior_bbox.height.max(1) as usize;
                     if m.len() != mw * mh {
-                        return false;
+                        return None;
                     }
                     let mut tot = 0usize;
                     let mut hit = 0usize;
@@ -315,11 +315,16 @@ impl TypesetEngine {
                             }
                         }
                     }
-                    tot > 0 && (hit as f64 / tot as f64) >= 0.88
+                    if tot == 0 || (hit as f64 / tot as f64) < 0.55 {
+                        return None;
+                    }
+                    // Erode 2px inside bubble boundary so glyphs never touch diagonal/curved black outlines
+                    Some(erode_mask_2px(m, mw, mh))
                 })
             } else {
                 None
             };
+            let clip_mask = eroded_clip_owned.as_deref();
 
             let changed = draw_fitted_lines(
                 &mut out,
@@ -459,6 +464,171 @@ fn restore_region_pixels(dst: &mut RgbImage, src: &RgbImage, region: BBox) {
             dst.put_pixel(x, y, *src.get_pixel(x, y));
         }
     }
+}
+
+/// Erode a binary bubble interior mask by 2px (Chebyshev radius 2) so hard-clipped text never
+/// collides with diagonal or curved dark bubble borders. Falls back to the original mask if
+/// erosion wipes out too much of a tiny bubble.
+fn erode_mask_2px(mask: &[u8], mw: usize, mh: usize) -> Vec<u8> {
+    if mw < 12 || mh < 12 || mask.len() != mw * mh {
+        return mask.to_vec();
+    }
+    let mut out = vec![0u8; mw * mh];
+    let mut kept = 0usize;
+    let mut orig = 0usize;
+    for y in 0..mh {
+        for x in 0..mw {
+            if mask[y * mw + x] == 0 {
+                continue;
+            }
+            orig += 1;
+            if x < 2 || y < 2 || x + 2 >= mw || y + 2 >= mh {
+                continue;
+            }
+            let mut all_in = true;
+            'check: for dy in -2isize..=2 {
+                let ny = (y as isize + dy) as usize;
+                for dx in -2isize..=2 {
+                    if dx.abs() + dy.abs() > 3 {
+                        continue;
+                    }
+                    let nx = (x as isize + dx) as usize;
+                    if mask[ny * mw + nx] == 0 {
+                        all_in = false;
+                        break 'check;
+                    }
+                }
+            }
+            if all_in {
+                out[y * mw + x] = 255;
+                kept += 1;
+            }
+        }
+    }
+    if orig > 0 && kept * 100 >= orig * 40 {
+        out
+    } else {
+        mask.to_vec()
+    }
+}
+
+/// Expand an unenclosed dialogue group's `bbox` cautiously (at most +14px X, +8px Y) without
+/// crossing into sibling dialogue boxes (6px gap) or dark bubble outlines on light surfaces.
+fn safe_unenclosed_layout_box(
+    reference: &RgbImage,
+    group: &DialogueGroup,
+    all_groups: &[DialogueGroup],
+    surface: &SurfaceRegion,
+) -> BBox {
+    let (w, h) = reference.dimensions();
+    let base = group.bbox.clamp(w, h);
+    let check_dark_border = !surface.is_dark && surface.safe_for_flat_fill;
+
+    let siblings: Vec<BBox> = all_groups
+        .iter()
+        .filter(|g| g.id != group.id && !g.is_promo)
+        .map(|g| g.bbox)
+        .collect();
+
+    let hits_sibling = |cand: BBox| -> bool {
+        siblings.iter().any(|sb| {
+            let ix1 = cand.x.max(sb.x - 6);
+            let iy1 = cand.y.max(sb.y - 6);
+            let ix2 = cand.right().min(sb.right() + 6);
+            let iy2 = cand.bottom().min(sb.bottom() + 6);
+            ix2 > ix1 && iy2 > iy1
+        })
+    };
+
+    let row_has_dark_border = |y: i32, x1: i32, x2: i32| -> bool {
+        if !check_dark_border || y < 0 || y >= h as i32 {
+            return false;
+        }
+        let ux1 = x1.clamp(0, w as i32 - 1) as u32;
+        let ux2 = x2.clamp(ux1 as i32 + 1, w as i32) as u32;
+        let mut tot = 0usize;
+        let mut dark = 0usize;
+        for x in (ux1..ux2).step_by(2) {
+            let p = reference.get_pixel(x, y as u32);
+            let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+            tot += 1;
+            if luma < 85.0 {
+                dark += 1;
+            }
+        }
+        tot >= 4 && dark * 100 >= tot * 18
+    };
+
+    let col_has_dark_border = |x: i32, y1: i32, y2: i32| -> bool {
+        if !check_dark_border || x < 0 || x >= w as i32 {
+            return false;
+        }
+        let uy1 = y1.clamp(0, h as i32 - 1) as u32;
+        let uy2 = y2.clamp(uy1 as i32 + 1, h as i32) as u32;
+        let mut tot = 0usize;
+        let mut dark = 0usize;
+        for y in (uy1..uy2).step_by(2) {
+            let p = reference.get_pixel(x as u32, y);
+            let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+            tot += 1;
+            if luma < 85.0 {
+                dark += 1;
+            }
+        }
+        tot >= 4 && dark * 100 >= tot * 18
+    };
+
+    let mut x1 = base.x;
+    let mut x2 = base.right();
+    let mut y1 = base.y;
+    let mut y2 = base.bottom();
+
+    for _ in 0..14 {
+        if x1 <= 0 {
+            break;
+        }
+        let nx = x1 - 1;
+        let cand = BBox::new(nx, y1, x2 - nx, y2 - y1);
+        if hits_sibling(cand) || col_has_dark_border(nx, y1, y2) {
+            break;
+        }
+        x1 = nx;
+    }
+    for _ in 0..14 {
+        if x2 >= w as i32 {
+            break;
+        }
+        let nx = x2 + 1;
+        let cand = BBox::new(x1, y1, nx - x1, y2 - y1);
+        if hits_sibling(cand) || col_has_dark_border(x2, y1, y2) {
+            break;
+        }
+        x2 = nx;
+    }
+    for _ in 0..8 {
+        if y1 <= 0 {
+            break;
+        }
+        let ny = y1 - 1;
+        let cand = BBox::new(x1, ny, x2 - x1, y2 - ny);
+        if hits_sibling(cand) || row_has_dark_border(ny, x1, x2) {
+            break;
+        }
+        y1 = ny;
+    }
+    for _ in 0..8 {
+        if y2 >= h as i32 {
+            break;
+        }
+        let ny = y2 + 1;
+        let cand = BBox::new(x1, y1, x2 - x1, ny - y1);
+        if hits_sibling(cand) || row_has_dark_border(y2, x1, x2) {
+            break;
+        }
+        y2 = ny;
+    }
+
+    BBox::new(x1, y1, (x2 - x1).max(1), (y2 - y1).max(1)).clamp(w, h)
 }
 
 #[allow(clippy::too_many_arguments)]

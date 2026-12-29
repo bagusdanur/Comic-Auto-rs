@@ -1,4 +1,4 @@
-use crate::logo_stamp::{LogoStampConfig, stamp_logo_in_memory};
+use crate::logo_stamp::LogoStampConfig;
 use comic_core::{BBox, OcrRegion, OcrResult};
 use image::{Rgb, RgbImage, Rgba, RgbaImage, imageops::{self, FilterType}};
 use regex::Regex;
@@ -15,7 +15,7 @@ pub fn confirmed_credit(text: &str) -> bool {
     static STRONG_RE: OnceLock<Regex> = OnceLock::new();
     let strong = STRONG_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:luacomic\.(?:org|net|com)|rinkocomics|rinko\s*comics?|mist\s*scans?|thunder\s*scans?|en-thunderscans|ecomix\.com|discor[do]\.gg/|dsc\.gg/|patreon\.com|staff\s+worked\s+on\s+this\s+chapter|worked\s+on\s+this\s+chapter|read\s+(?:only\s+)?at|read\s+this\s+ser[il]es|read\s+the\s+chapter\s+on|reader\s+that\s+does\s+not\s+support|website\s*has\s*been\s*detected|support\s+us|your\s+support\s+means|continuing\s+to\s+publish|more\s+amazing\s+ser[il]es|quality\s+and\s+translation|translated\s+by|scanlat(?:ed|ion)\s+by|join\s+our\s+discord|www\.[a-z0-9-]+\.[a-z]{2,}|\b[a-z0-9-]*(?:scans?|comics?|omics?|m[il1e]es?|toon|manga|manhwa)\.(?:org|com|net|gg|io|to|me|tv|co|cc|xyz|site|live|club)\b)",
+            r"(?i)(?:luacomic\.(?:org|net|com)|nyx\s*scans?|nyxscans|mgeko|mangageko|manhuaus|kunmanga|rin[krd][oc0]\s*c?o?[nm][hi1l]?[ce]?s?|rinkocomics|rinko\s*comics?|conhics\.com|comcs\.com|mist\s*scans?|thunder\s*scans?|en-thunderscans|ecomix\.com|discor[do]\.gg/|dsc\.gg/|patreon\.com|staff\s+worked\s+on\s+this\s+chapter|worked\s+on\s+this\s+chapter|read\s+(?:only\s+)?at|read\s+this\s+ser[il]es|read\s+the\s+chapter\s+on|reader\s+that\s+does\s+not\s+support|website\s*has\s*been\s*detected|support\s+us|your\s+support\s+means|continuing\s+to\s+publish|more\s+amazing\s+ser[il]es|quality\s+and\s+translation|translated\s+by|scanlat(?:ed|ion)\s+by|join\s+our\s+discord|www\.[a-z0-9-]+\.[a-z]{2,}|\b[a-z0-9-]*(?:scans?|comics?|omics?|m[il1e]es?|toon|manga|manhwa)\.(?:org|com|net|gg|io|to|me|tv|co|cc|xyz|site|live|club)\b)",
         )
         .unwrap()
     });
@@ -26,7 +26,7 @@ pub fn confirmed_credit(text: &str) -> bool {
     static BRAND_RE: OnceLock<Regex> = OnceLock::new();
     let brand = BRAND_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^\s*(?:a?\s*warning!?|eva\s*scans|mist\s*scans?|ken\s*(?:comics?|scans?)|luster\s*scans?|asura\s*scans?|vortex\s*scans?|thunder\s*scans?|thunder|scans|luacomic|flame\s*comics?|reaper\s*scans?|rinko|rinkc|inko|rink|reach\s+out!?)\s*[!|•·\-]*\s*$",
+            r"(?i)^\s*(?:a?\s*warning!?|eva\s*scans|mist\s*scans?|nyx\s*scans?|ken\s*(?:comics?|scans?)|luster\s*scans?|asura\s*scans?|vortex\s*scans?|thunder\s*scans?|thunder|scans|luacomic|flame\s*comics?|reaper\s*scans?|rinko|rinkc|rinkd|rinro|inko|rink|cs\.com|ics\.com|reach\s+out!?)\s*[!|•·\-]*\s*$",
         )
         .unwrap()
     });
@@ -85,10 +85,16 @@ fn is_floating_watermark_token(text: &str) -> bool {
         compact.as_str(),
         "rinko"
             | "rinkc"
+            | "rinkd"
+            | "rinro"
             | "inko"
             | "rink"
             | "comics.com"
             | "omics.com"
+            | "conhics.com"
+            | "comcs.com"
+            | "cs.com"
+            | "ics.com"
             | "mies.com"
             | "rinkocomics.com"
     )
@@ -294,10 +300,15 @@ pub fn detect_credit_card_bands(img: &RgbImage, ocr: &OcrResult) -> CreditCardBa
 pub struct BrandingReplaceReport {
     pub intro_replaced: bool,
     pub outro_replaced: bool,
+    /// True when a standalone outro credit card was painted in-place with Ryukomik's banner
+    /// (so we should not append a second outro banner underneath).
+    pub outro_painted_in_place: bool,
     /// Pixels cleanly cropped from the top of the image to remove a raw intro credit card.
     pub crop_top: u32,
     /// Pixels cleanly cropped from the bottom of the image to remove a raw outro credit card.
     pub crop_bottom: u32,
+    /// Height in pixels of the Ryukomik outro banner cleanly appended to the final strip.
+    pub banner_appended_height: u32,
     pub pills_replaced: usize,
     pub visual_logos_replaced: usize,
 }
@@ -330,8 +341,8 @@ fn cached_templates_for_dir(branding_dir: &Path) -> Vec<crate::template::VisualL
 /// 1. Full-width top intro warning/promo card -> cleanly CROPPED OFF (never patched line-by-line).
 /// 2. Full-width bottom outro credit card (+ publisher credit above it) -> cleanly CROPPED OFF.
 /// 3. Mid-page scanlator badge/ribbon pills (e.g. ThunderScans purple hexagon + ribbon,
-///    MistScans/LuaComic/Luster/KenComics pills) -> erased cleanly via MI-GAN/LaMa and optionally
-///    stamped with a single sparse Ryukomik `watermark.png` (never stacked vertically).
+///    NYXSCANS, RINKOCOMICS, MistScans/LuaComic/Luster/KenComics pills) -> erased cleanly via
+///    MI-GAN/LaMa without mid-page watermark clutter.
 /// 4. Textless visual logo emblems (`vortex-red-template.png` & `templates/*.png`) -> detected via
 ///    multi-scale ZNCC visual template matching and seamlessly reconstructed via MI-GAN/LaMa ONNX.
 pub fn replace_scanlator_branding(
@@ -404,6 +415,7 @@ pub fn replace_scanlator_branding_with_inpaint(
             if let Some(y_start) = bands.outro_top_y {
                 paint_ryukomik_banner_region(img, y_start, h, banner_path);
                 report.outro_replaced = true;
+                report.outro_painted_in_place = true;
             }
         }
 
@@ -557,22 +569,36 @@ fn classify_midpage_credit(text_box: BBox, cluster_text: &str) -> MidpageCreditK
     if is_wide_phrase {
         return MidpageCreditKind::WidePill;
     }
-    // Single-line compact domain pill like `RINKOCOMICS.COM` (no spaces, height <= 28)
-    if compact_no_ws.contains("rinkocomics") && text_box.height <= 28 {
+    // Single-line compact domain pill like `NYXSCANS.COM`, `RINKOCOMICS.COM`, `RINROCOMICS.COM`, `RINKDCOMICS.COM`
+    let is_rinko_domain_pill = (compact_no_ws.contains("rinkocomics")
+        || compact_no_ws.contains("rinrocomics")
+        || compact_no_ws.contains("rinkdcomics")
+        || (compact_no_ws.starts_with("rin") && compact_no_ws.contains("comics.com")))
+        && text_box.height <= 34;
+    let is_nyx_pill = compact_no_ws.contains("nyxscans") || compact_no_ws.contains("nyxscan");
+    if is_rinko_domain_pill || is_nyx_pill {
         return MidpageCreditKind::CompactPill;
     }
-    // Stacked decorative watermark (`RINKO COMICS.COM`) or partial fragment (`COMICS.COM`, `OMICS.COM`, `MIeS.COM`, `RINKO`)
+    // Stacked decorative watermark (`RINKO COMICS.COM`, `RINKO COMCS.COM`, `RIN KO CONHICS.COM`)
+    // or partial fragment (`COMICS.COM`, `OMICS.COM`, `MIeS.COM`, `CS.COM`, `RINKO`)
     let is_floating = lc.contains("rinko")
         || lc.contains("rinkc")
+        || lc.contains("rinkd")
+        || lc.contains("rinro")
+        || lc.contains("rin ko")
         || lc.contains("inko")
         || lc == "rink"
+        || compact_no_ws.contains("conhics.com")
+        || compact_no_ws.contains("comcs.com")
         || compact_no_ws == "comics.com"
         || compact_no_ws == "omics.com"
+        || compact_no_ws == "cs.com"
+        || compact_no_ws == "ics.com"
         || compact_no_ws == "mies.com";
     if is_floating {
         return MidpageCreditKind::FloatingWatermark;
     }
-    if text_box.height <= 28 && !lc.contains(' ') {
+    if text_box.height <= 34 && !lc.contains(' ') {
         MidpageCreditKind::CompactPill
     } else {
         MidpageCreditKind::WidePill
@@ -655,9 +681,8 @@ fn fill_row_outside_average(img: &mut RgbImage, ty: u32, span_x1: u32, span_x2: 
 /// Handle a mid-page scanlator credit item:
 /// - Floating translucent watermarks (`RINKO COMICS.COM`): cleanly flat-erase ONLY when sitting on a
 ///   uniform gutter/background (`std <= 18.0`); leave untouched if overlapping hair/face/bubble borders.
-/// - Panel-edge badge pills (`RINKOCOMICS.COM`, `EN-THUNDERSCANS.COM`, etc.): detect BOTH top and
-///   bottom gutters + crisp dark panel borders, inpaint the panel art side with LaMa ONNX, and stamp
-///   Ryukomik's logo cleanly in place.
+/// - Panel-edge badge pills (`NYXSCANS.COM`, `RINKOCOMICS.COM`, `EN-THUNDERSCANS.COM`, etc.): detect
+///   BOTH top and bottom gutters + crisp dark panel borders, and inpaint the panel art side cleanly.
 fn replace_midpage_credit_item(
     img: &mut RgbImage,
     text_box: BBox,
@@ -671,8 +696,14 @@ fn replace_midpage_credit_item(
     if kind == MidpageCreditKind::FloatingWatermark {
         let lc = cluster_text.trim().to_ascii_lowercase();
         let is_bottom_line_only = text_box.height <= 26
-            && (lc.contains("omics.com") || lc.contains("comics.com") || lc.contains("mies.com"))
-            && !lc.contains("rink");
+            && (lc.contains("omics.com")
+                || lc.contains("comics.com")
+                || lc.contains("conhics.com")
+                || lc.contains("comcs.com")
+                || lc.contains("cs.com")
+                || lc.contains("mies.com"))
+            && !lc.contains("rink")
+            && !lc.contains("rin ");
         let wm_x1 = (text_box.x - if is_bottom_line_only { 38 } else { 18 }).max(0) as u32;
         let wm_x2 = (text_box.right() + 18).min(w as i32) as u32;
         let wm_y1 = (text_box.y - if is_bottom_line_only { 48 } else { 14 }).max(0) as u32;
@@ -696,7 +727,7 @@ fn replace_midpage_credit_item(
     }
 
     let (pad_l, pad_r, pad_t, pad_b) = match kind {
-        MidpageCreditKind::CompactPill => (88, 28, 36, 30),
+        MidpageCreditKind::CompactPill => (104, 44, 38, 34),
         MidpageCreditKind::WidePill => (128, 64, 42, 42),
         MidpageCreditKind::FloatingWatermark => unreachable!(),
     };
@@ -1384,8 +1415,29 @@ fn alpha_blend_rgba(dst: &mut RgbImage, src: &RgbaImage, ox: u32, oy: u32, opaci
     }
 }
 
-/// Apply branding cleanly: replace raw scanlator credits/pills first, then stamp corner logo
-/// only if an outro banner wasn't already placed at the bottom (prevents double-stamping!).
+/// Append Ryukomik's full-width outro banner (`assets/branding/banner.png`) cleanly below `img`,
+/// scaled to match `img.width()` exactly while preserving aspect ratio. Returns appended height in px.
+pub fn append_ryukomik_outro_banner(img: &mut RgbImage, banner_path: &Path) -> u32 {
+    let (w, h) = img.dimensions();
+    if w < 100 || h == 0 {
+        return 0;
+    }
+    let Some(banner) = load_cached_banner(banner_path) else {
+        return 0;
+    };
+    let bw = banner.width().max(1);
+    let bh = banner.height().max(1);
+    let target_h = ((bh as f32 * (w as f32 / bw as f32)).round() as u32).clamp(40, 1200);
+    let resized = imageops::resize(&banner, w, target_h, FilterType::Lanczos3);
+    let mut combined = RgbImage::new(w, h.saturating_add(target_h));
+    imageops::replace(&mut combined, img, 0, 0);
+    imageops::replace(&mut combined, &resized, 0, h as i64);
+    *img = combined;
+    target_h
+}
+
+/// Apply branding cleanly: crop raw intro/outro credit cards, erase mid-page pills & visual logos
+/// cleanly without small mid-page logos, and append Ryukomik's outro banner on the final strip only.
 pub fn apply_full_page_branding(
     img: &mut RgbImage,
     ocr: &OcrResult,
@@ -1395,8 +1447,12 @@ pub fn apply_full_page_branding(
     apply_full_page_branding_with_inpaint(img, ocr, logo_cfg, banner_path, None)
 }
 
-/// Apply branding cleanly using an optional external inpaint callback (e.g. LaMa ONNX)
+/// Apply branding cleanly using an optional external inpaint callback (e.g. MI-GAN/LaMa ONNX)
 /// for mid-page scanlator pill removal.
+/// Unified K6 branding rule:
+/// - Mid-page strips (`!logo_cfg.enabled`): erase raw credits/pills/visual logos cleanly, zero logos stamped.
+/// - Final strip (`logo_cfg.enabled`): erase raw credits/pills/visual logos cleanly, and append
+///   full-width `assets/branding/banner.png` cleanly at the bottom (never stamping small corner/mid-page logos).
 pub fn apply_full_page_branding_with_inpaint(
     img: &mut RgbImage,
     ocr: &OcrResult,
@@ -1404,26 +1460,18 @@ pub fn apply_full_page_branding_with_inpaint(
     banner_path: &Path,
     inpaint_fn: Option<PillInpaintFn<'_>>,
 ) -> BrandingReplaceReport {
-    // Always erase raw scanlator credits/pills/visual logos via LaMa on EVERY strip,
-    // but only stamp Ryukomik's mid-page watermark when `logo_cfg.enabled` is true (sparse cadence).
-    let effective_logo_path = if logo_cfg.enabled {
-        logo_cfg.logo_path.as_path()
-    } else {
-        Path::new("")
-    };
-    let report = replace_scanlator_branding_with_inpaint(
+    // Always pass empty logo_path so mid-page pills & visual logos are erased cleanly without
+    // stamping any small Ryukomik watermark over artwork or mid-page gutters.
+    let mut report = replace_scanlator_branding_with_inpaint(
         img,
         ocr,
-        effective_logo_path,
+        Path::new(""),
         banner_path,
         inpaint_fn,
     );
-    if !report.outro_replaced
-        && report.pills_replaced == 0
-        && report.visual_logos_replaced == 0
-        && logo_cfg.enabled
-    {
-        let _ = stamp_logo_in_memory(img, logo_cfg);
+    if logo_cfg.enabled && !report.outro_painted_in_place {
+        let appended = append_ryukomik_outro_banner(img, banner_path);
+        report.banner_appended_height = appended;
     }
     report
 }
@@ -1449,6 +1497,65 @@ mod tests {
         assert!(confirmed_credit("OMICS.COM"));
         assert!(confirmed_credit("MIeS.COM"));
         assert!(confirmed_credit("RINKOCOMICS.COM"));
+        assert!(confirmed_credit("RINROCOMICS.COM"));
+        assert!(confirmed_credit("RINKDCOMICS.COM"));
+        assert!(confirmed_credit("RINKO COMCS.COM"));
+        assert!(confirmed_credit("RIN KO CONHICS.COM"));
+        assert!(confirmed_credit("CS.COM"));
+        assert!(confirmed_credit("NYXSCANS.COM"));
+        assert!(confirmed_credit("NYXSCANS"));
+        assert!(confirmed_credit("mgeko.cc"));
+        assert_eq!(
+            classify_midpage_credit(BBox::new(100, 12572, 175, 26), "NYXSCANS.COM"),
+            MidpageCreditKind::CompactPill
+        );
+        assert_eq!(
+            classify_midpage_credit(BBox::new(73, 1227, 146, 21), "RINROCOMICS.COM"),
+            MidpageCreditKind::CompactPill
+        );
+        assert_eq!(
+            classify_midpage_credit(BBox::new(73, 10412, 146, 22), "RINKDCOMICS.COM"),
+            MidpageCreditKind::CompactPill
+        );
+    }
+
+    #[test]
+    fn final_strip_appends_banner_and_mid_strip_leaves_height_unchanged() {
+        let dir = std::env::temp_dir().join(format!("comic_brand_banner_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let banner_path = dir.join("banner.png");
+        let banner = RgbImage::from_pixel(400, 160, Rgb([20, 24, 38]));
+        banner.save(&banner_path).unwrap();
+
+        let ocr = OcrResult {
+            backend: "test".into(),
+            width: 800,
+            height: 600,
+            region_count: 0,
+            regions: vec![],
+            text_blocks: vec![],
+            seconds: 0.0,
+            peak_rss_mb: 0.0,
+        };
+        let mut mid_img = RgbImage::from_pixel(800, 600, Rgb([255, 255, 255]));
+        let mid_cfg = LogoStampConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        let mid_rep = apply_full_page_branding(&mut mid_img, &ocr, &mid_cfg, &banner_path);
+        assert_eq!(mid_rep.banner_appended_height, 0);
+        assert_eq!(mid_img.dimensions(), (800, 600));
+
+        let mut last_img = RgbImage::from_pixel(800, 600, Rgb([255, 255, 255]));
+        let last_cfg = LogoStampConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let last_rep = apply_full_page_branding(&mut last_img, &ocr, &last_cfg, &banner_path);
+        // 400x160 scaled to width 800 => height 320
+        assert_eq!(last_rep.banner_appended_height, 320);
+        assert_eq!(last_img.dimensions(), (800, 920));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -495,7 +495,8 @@ pub fn build_translation_prompt_with_vision_and_lang(
     if let Some(lang) = source_language.map(str::trim).filter(|s| !s.is_empty()) {
         match lang.to_ascii_lowercase().as_str() {
             "ko" | "kr" => prompt.push_str(
-                "Source RAW language: Korean (Manhwa). Translate natural Korean dialogue into fluent Indonesian manhwa style; map honorifics (형/오빠/누나/언니/선배/-님/-씨) accurately and consistently with the character matrix; keep Korean personal names in standard romanization.\n",
+                "Source RAW language: Korean (Manhwa). Translate natural Korean dialogue into fluent Indonesian manhwa style; map honorifics (형/오빠/누나/언니/선배/-님/-씨) accurately and consistently with the character matrix; keep Korean personal names in standard romanization. \
+                 PERHATIAN NAMA KARAKTER & IDIOM KOREA: Cek Canonical terminology terlebih dahulu dan JANGAN menerjemahkan nama karakter yang mirip kata benda secara harfiah (contoh: jika `주인` adalah nama karakter `Ju-in`, JANGAN terjemahkan menjadi 'pemilik'/'Tuan' kecuali konteks jelas merujuk pemilik tempat/hewan; `저리 가` = 'minggir sana'/'pergi sana', BUKAN 'pergi ke kuil'). Kata pendek 1 suku kata (`왜.`, `자.`, `뭐`, `응`, `네`) WAJIB diterjemahkan alami.\n",
             ),
             "ja" | "jp" => prompt.push_str(
                 "Source RAW language: Japanese (Manga, read right-to-left). Translate natural Japanese dialogue into fluent Indonesian manga style; reflect speech registers (俺/僕/私/お前/敬語) naturally; map honorifics (-さん/-くん/-ちゃん/-先輩/-様/お兄ちゃん/お姉ちゃん) consistently.\n",
@@ -582,23 +583,24 @@ pub fn build_translation_prompt_with_vision_and_lang(
         }
     }
 
-    // Merge explicit glossary + comic memory terminology
+    // Merge explicit glossary + comic memory terminology.
+    // Include up to 120 entries unconditionally so cross-script RAWs (e.g. Korean source vs
+    // romanized glossary keys like `Seo Ju-in`) NEVER drop locked character names!
     let combined_text_lc = items
         .iter()
         .map(|(_, t)| t.to_ascii_lowercase())
         .collect::<Vec<_>>()
         .join(" ");
     let mut active_terms: Vec<(&String, &String)> = Vec::new();
+    let total_terms = glossary.len() + memory.terminology.len();
     for (k, v) in glossary.iter().chain(memory.terminology.iter()) {
-        if glossary.len() + memory.terminology.len() <= 50
-            || combined_text_lc.contains(&k.to_ascii_lowercase())
-        {
+        if total_terms <= 120 || combined_text_lc.contains(&k.to_ascii_lowercase()) {
             active_terms.push((k, v));
         }
     }
     if !active_terms.is_empty() {
         prompt.push_str("\nCanonical terminology (MUST follow):\n");
-        for (k, v) in active_terms.into_iter().take(60) {
+        for (k, v) in active_terms.into_iter().take(120) {
             prompt.push_str(&format!("- {k} => {v}\n"));
         }
     }
@@ -625,7 +627,7 @@ fn split_clitic_re() -> &'static Regex {
 
 fn stray_dot_punct_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\.([?!])").unwrap())
+    RE.get_or_init(|| Regex::new(r"([^.])\.([?!])").unwrap())
 }
 
 fn missing_space_after_punct_re() -> &'static Regex {
@@ -633,14 +635,45 @@ fn missing_space_after_punct_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"([?!])([A-Za-z])").unwrap())
 }
 
+/// Normalize standalone two-dot ellipses (`..`) into proper three-dot ellipses (`...`)
+/// while leaving single periods (`.`) and existing `...` untouched.
+fn normalize_double_dots(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    let mut dot_run = 0usize;
+    for ch in s.chars() {
+        if ch == '.' {
+            dot_run += 1;
+        } else {
+            if dot_run == 2 {
+                out.push_str("...");
+            } else {
+                for _ in 0..dot_run {
+                    out.push('.');
+                }
+            }
+            dot_run = 0;
+            out.push(ch);
+        }
+    }
+    if dot_run == 2 {
+        out.push_str("...");
+    } else {
+        for _ in 0..dot_run {
+            out.push('.');
+        }
+    }
+    out
+}
+
 /// Apply deterministic Indonesian post-processing:
-/// - normalize split clitics (`ku kumpulkan` -> `kukumpulkan`)
+/// - normalize standalone `..` into `...` (`Aduh..um..` -> `Aduh...um...`, `panas..?` -> `panas...?`)
 /// - normalize stray `.?` / missing space after `?`/`!` (`Rambut.?Terus` -> `Rambut? Terus`)
+/// - normalize split clitics (`ku kumpulkan` -> `kukumpulkan`)
 /// - restore canonical aliases
 /// - apply pronoun policy
 pub fn postprocess_indonesian(text: &str, memory: &ComicMemory) -> String {
-    let mut out = text.trim().to_string();
-    out = stray_dot_punct_re().replace_all(&out, "$1").into_owned();
+    let mut out = normalize_double_dots(text.trim());
+    out = stray_dot_punct_re().replace_all(&out, "$1$2").into_owned();
     out = missing_space_after_punct_re()
         .replace_all(&out, "$1 $2")
         .into_owned();
@@ -681,6 +714,10 @@ mod tests {
         assert_eq!(
             postprocess_indonesian("Diawarnai rambut.?Terus bajunya kenapa?!Astaga", &mem),
             "Diawarnai rambut? Terus bajunya kenapa?! Astaga"
+        );
+        assert_eq!(
+            postprocess_indonesian("Aduh..um.. masuk angin di musim panas..?", &mem),
+            "Aduh...um... masuk angin di musim panas...?"
         );
     }
 

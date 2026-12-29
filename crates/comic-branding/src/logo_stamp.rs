@@ -3,7 +3,7 @@ use comic_core::AppConfig;
 use image::{Rgba, RgbaImage, RgbImage, imageops::{self, FilterType}};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LogoStampConfig {
     pub enabled: bool,
     pub logo_path: PathBuf,

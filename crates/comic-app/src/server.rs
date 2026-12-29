@@ -187,9 +187,28 @@ fn serve_spa_index(rt: &PipelineRuntime) -> Response {
 
 async fn get_health(State(rt): State<AppState>) -> Json<Value> {
     let snap = SystemSnapshot::capture();
+    let active_model = rt
+        .db
+        .get_setting("ninerouter_model", &rt.cfg.ninerouter_model)
+        .unwrap_or_else(|_| rt.cfg.ninerouter_model.clone());
+    let fallback_models: Vec<String> = rt
+        .db
+        .get_setting(
+            "ninerouter_fallback_models",
+            &rt.cfg.ninerouter_fallback_models.join(","),
+        )
+        .unwrap_or_else(|_| rt.cfg.ninerouter_fallback_models.join(","))
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     Json(json!({
         "status": "ok",
         "engine": "comic-auto-rs",
+        "version": env!("CARGO_PKG_VERSION"),
+        "git_commit": option_env!("GIT_COMMIT_HASH").unwrap_or("unknown"),
+        "translation_model": active_model,
+        "fallback_models": fallback_models,
         "ui": "sveltekit-embedded",
         "ocr_models_present": rt.ocr.models_present(),
         "ko_ocr_model_present": rt.ocr.ko_model_present(),

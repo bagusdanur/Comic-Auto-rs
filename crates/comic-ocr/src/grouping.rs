@@ -33,7 +33,7 @@ fn promo_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:luacomic\.(?:org|net|com)|rinkocomics|rinko\s*comics?|ken\s*comics?|ken\s*scans?|luster\s*scans?|asura\s*scans?|thunder\s*scans?|en-thunderscans|vortex\s*scans?|mist\s*scans?|ecomix\.com|staff\s+worked\s+on\s+this\s+chapter|worked\s+on\s+this\s+chapter|read\s+(?:only\s+)?at|read\s+this\s+ser[il]es|read\s+the\s+chapter\s+on|support\s+us|your\s+support\s+means|reader\s+that\s+does\s+not\s+support|website\s*has\s*been\s*detected|continuing\s+to\s+publish|quality\s+and\s+translation|discor[do]\.gg/|dsc\.gg/|patreon\.com|\.org\b|\.com\b|\.net\b|^\s*(?:a?\s*warning!?|reach\s+out!?|rinko|rinkc|inko|rink)\s*$)",
+            r"(?i)(?:luacomic\.(?:org|net|com)|nyx\s*scans?|nyxscans|mgeko|mangageko|manhuaus|kunmanga|rin[krd][oc0]\s*c?o?[nm][hi1l]?[ce]?s?|rinkocomics|rinko\s*comics?|conhics\.com|comcs\.com|ken\s*comics?|ken\s*scans?|luster\s*scans?|asura\s*scans?|thunder\s*scans?|en-thunderscans|vortex\s*scans?|mist\s*scans?|ecomix\.com|staff\s+worked\s+on\s+this\s+chapter|worked\s+on\s+this\s+chapter|read\s+(?:only\s+)?at|read\s+this\s+ser[il]es|read\s+the\s+chapter\s+on|support\s+us|your\s+support\s+means|reader\s+that\s+does\s+not\s+support|website\s*has\s*been\s*detected|continuing\s+to\s+publish|quality\s+and\s+translation|discor[do]\.gg/|dsc\.gg/|patreon\.com|\.org\b|\.com\b|\.net\b|^\s*(?:a?\s*warning!?|reach\s+out!?|rinko|rinkc|inko|rink|cs\.com|ics\.com)\s*$)",
         )
         .unwrap()
     })
