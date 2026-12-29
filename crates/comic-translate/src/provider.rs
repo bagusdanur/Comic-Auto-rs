@@ -546,8 +546,8 @@ impl TranslationClient {
         let prompt = format!(
             "Kamu adalah EDITOR BAHASA INDONESIA senior untuk Webtoon/Manhwa Ryukomik.\n\
              Tugasmu memoles draf terjemahan berikut agar:\n\
-             1. Terasa 100% luwes, alami, dan hidup seperti rilis pro Webtoon/Manhwa Indonesia (Kiryuu/Lumoscomic) — ubah kata kaku/baku jadi santai alami ('ponsel'->'HP', 'Sedang apa?'->'Lagi ngapain?', 'kerja paruh waktu'/'Alba'->'kerja part-time'/'shift', 'Sepertinya'->'Kayaknya', 'Sampai jumpa besok'->'Ketemu besok', 'dahi'->'jidat', 'Sesemarak ini'->'Semencolok/Semenawan ini', 'Tidak ada yang keliru'->'Nggak salah lagi', 'Spesifikasi fisiknya di luar batas'->'Spek fisiknya di luar nalar', 'Bro Informasi'->'Makelar Informasi').\n\
-             2. Perbaiki semua typo & ejaan KBBI ('jitikan'->'jitakan', 'merubah'->'mengubah', 'memperdulikan'->'memedulikan', 'SMA & SMA'->'SMP & SMA', 'Distrik O'->'Distrik 0'), dan pastikan 2 balon berurutan yang memecah 1 kata/seruan bersambung alami (misal `아잇 깜..` + `짝이야.!!` = `깜짝이야!!` -> `'Aduh, bikin...'` + `'kaget aja!!'`, BUKAN `'Bercanda!!'`).\n\
+             1. Terasa 100% luwes, alami, dan hidup seperti percakapan pembaca Webtoon Indonesia — ubah kata kaku/baku jadi santai alami ('ponsel'->'HP', 'Sedang apa?'->'Lagi ngapain?', 'kerja paruh waktu'/'Alba'->'kerja part-time'/'shift', 'Sepertinya'->'Kayaknya', 'Sampai jumpa besok'->'Ketemu besok', 'dahi'->'jidat', 'Sesemarak ini'->'Semencolok/Semenawan ini').\n\
+             2. Perbaiki semua typo & ejaan KBBI ('jitikan'->'jitakan', 'merubah'->'mengubah', 'memperdulikan'->'memedulikan'), dan pastikan 2 balon berurutan yang memecah 1 kata/seruan bersambung alami (misal `아잇 깜..` + `짝이야.!!` = `깜짝이야!!` -> `'Aduh, bikin...'` + `'kaget aja!!'`, BUKAN `'Bercanda!!'`).\n\
              3. JANGAN pernah mengubah nama karakter dari glosarium, JANGAN membalik makna, dan JANGAN menukar Kakak/Adik.\n\
              4. Kembalikan \"__SKIP__\" HANYA jika item benar-benar BUKAN dialog yang perlu diubah (nama Latin/Inggris di layar HP yang ejaannya sudah sama persis, poster dinding, papan jalan/halte, kemasan snack, kredit pembuat, atau SFX latar). Untuk nama kontak dalam huruf Korea/Jepang/Mandarin (misal '서아'->'Seo-ah', '김서아'->'Kim Seo-ah') TETAP terjemahkan/romanisasi akurat agar pembaca Indonesia bisa membacanya! DILARANG KERAS meng-skip kalimat dialog/pikiran asli walaupun ada 1 huruf typo OCR!\n\
              5. Jika draf sudah sangat alami, pertahankan apa adanya.\n\
@@ -1063,13 +1063,6 @@ pub fn is_protected_dialogue(
 
     // Multi-line prose dialogue (e.g. 720px English speech bubbles with avg_line_h 18..22px, bbox_h >= 50)
     if bbox_h >= 48 && word_count >= 4 && substantive_chars >= 16 {
-        return true;
-    }
-
-    // Tall dramatic story labels / title overlays over characters (e.g. 52px `DISTRICT 3`,
-    // `JEONGWON MIDDLE & HIGH SCHOOL`, `DISCIPLINE COMMITTEE`, `"THE WILD HORSE OF DISTRICT 0"`).
-    // Never mistake big 34px+ story captions for tiny background street signs!
-    if avg_line_h >= 34.0 && substantive_chars >= 5 {
         return true;
     }
 

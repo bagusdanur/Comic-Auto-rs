@@ -311,15 +311,7 @@ impl CleanEngine {
             }
 
             let work_box = group.bbox.expand(10, 10, w, h);
-            let dilation = if surface.eligible_for_lama {
-                if !surface.is_enclosed && group.bbox.width >= 260 {
-                    6
-                } else {
-                    4
-                }
-            } else {
-                3
-            };
+            let dilation = if surface.eligible_for_lama { 4 } else { 3 };
             let (mask, mask_count) = build_glyph_mask_with_neural(
                 source,
                 work_box,
@@ -636,13 +628,7 @@ impl CleanEngine {
         patch_box: BBox,
         patch_mask: &[u8],
     ) -> Result<(RgbImage, &'static str)> {
-        let active_px = patch_mask.iter().filter(|&&v| v > 0).count();
-        let is_large_hole = active_px >= 9000 || patch_box.width >= 340 || patch_box.height >= 190;
-        let prefer_lama = match self.preferred_backend() {
-            InpaintBackend::Lama => true,
-            InpaintBackend::Migan => false,
-            InpaintBackend::Auto => is_large_hole,
-        };
+        let prefer_lama = self.preferred_backend() == InpaintBackend::Lama;
         if prefer_lama {
             if self.lama_model_present() {
                 match self.inpaint_patch_lama(source, patch_box, patch_mask) {

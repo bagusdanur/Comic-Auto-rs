@@ -52,42 +52,11 @@ pub fn extract_source_colors(
         };
     }
 
-    // Detect whether the RAW lettering inside `bbox` uses pro scanlation black-core + crisp white halo
-    // (very dark ink pixels AND pure-white outline pixels coexisting inside the text box).
-    let mut total_px = 0usize;
-    let mut dark_ink_px = 0usize;
-    let mut pure_white_px = 0usize;
-    for y in (b.y as u32)..(b.bottom() as u32).min(h) {
-        for x in (b.x as u32)..(b.right() as u32).min(w) {
-            total_px += 1;
-            let p = reference.get_pixel(x, y);
-            let pl = luma([p[0], p[1], p[2]]);
-            let max_c = p[0].max(p[1]).max(p[2]);
-            let min_c = p[0].min(p[1]).min(p[2]);
-            if pl <= 48.0 {
-                dark_ink_px += 1;
-            }
-            if min_c >= 230 && (max_c - min_c) <= 22 {
-                pure_white_px += 1;
-            }
-        }
-    }
-    let dark_frac = if total_px > 0 { dark_ink_px as f32 / total_px as f32 } else { 0.0 };
-    let white_frac = if total_px > 0 { pure_white_px as f32 / total_px as f32 } else { 0.0 };
-    let has_black_core_white_halo = dark_frac >= 0.05 && white_frac >= 0.07;
-
-    // Standard flat light bubbles get crisp dark ink with no heavy stroke unless colored or unenclosed on art
+    // Standard flat light bubbles get crisp dark ink with no heavy stroke unless colored
     match surface.kind {
         SurfaceKind::FlatLightBubble | SurfaceKind::GradientBubble => {
             let sat = saturation(text_rgb);
-            if !surface.is_enclosed && bg_luma < 236.0 {
-                // Floating text near a shaded/tinted panel edge gets a clean white halo for pop
-                TextStyleColors {
-                    text_rgb: if sat > 75 && luma(text_rgb) < 165.0 { text_rgb } else { [15, 15, 15] },
-                    stroke_width: 3,
-                    stroke_rgb: [255, 255, 255],
-                }
-            } else if sat > 60 {
+            if sat > 60 {
                 // Colored / pastel-halo lettering gets subtle white halo for crispness
                 TextStyleColors {
                     text_rgb,
@@ -103,8 +72,8 @@ pub fn extract_source_colors(
             }
         }
         SurfaceKind::FlatDarkBubble => TextStyleColors {
-            text_rgb: if luma(text_rgb) < 185.0 {
-                [250, 250, 250]
+            text_rgb: if luma(text_rgb) < 180.0 {
+                [248, 248, 248]
             } else {
                 text_rgb
             },
@@ -112,44 +81,15 @@ pub fn extract_source_colors(
             stroke_rgb: [12, 12, 16],
         },
         SurfaceKind::OrnateFrame | SurfaceKind::Artwork => {
-            // Pro Kiryuu/Lumoscomic floating artwork standard:
-            // - If original lettering has black core + white halo (most action manhwa), ALWAYS render
-            //   crisp jet-black `[14, 14, 18]` with a thick pure-white `[255, 255, 255]` halo!
-            // - If original lettering is pure white on dark background without a white halo, render
-            //   pure crisp white `[252, 252, 252]` with a thick jet-black `[12, 12, 16]` outline!
-            // - Never emit washed-out muddy/beige ink over dark artwork.
-            if has_black_core_white_halo {
-                TextStyleColors {
-                    text_rgb: [14, 14, 18],
-                    stroke_width: 4,
-                    stroke_rgb: [255, 255, 255],
-                }
-            } else if bg_luma < 105.0 && white_frac >= 0.05 {
-                TextStyleColors {
-                    text_rgb: [252, 252, 252],
-                    stroke_width: 4,
-                    stroke_rgb: [12, 12, 16],
-                }
-            } else if saturation(text_rgb) > 85 && luma(text_rgb) > 65.0 && luma(text_rgb) < 210.0 {
-                // Vivid intentional colored display text (e.g. crimson red / gold title)
-                let stroke_rgb = if luma(text_rgb) >= 140.0 { [12, 12, 16] } else { [255, 255, 255] };
-                TextStyleColors {
-                    text_rgb,
-                    stroke_width: 4,
-                    stroke_rgb,
-                }
-            } else if bg_luma < 95.0 {
-                TextStyleColors {
-                    text_rgb: [252, 252, 252],
-                    stroke_width: 4,
-                    stroke_rgb: [12, 12, 16],
-                }
+            let stroke_rgb = if luma(text_rgb) >= 140.0 {
+                [14, 14, 18]
             } else {
-                TextStyleColors {
-                    text_rgb: [14, 14, 18],
-                    stroke_width: 4,
-                    stroke_rgb: [255, 255, 255],
-                }
+                [250, 250, 250]
+            };
+            TextStyleColors {
+                text_rgb,
+                stroke_width: 3,
+                stroke_rgb,
             }
         }
         SurfaceKind::SourceCredit => TextStyleColors {

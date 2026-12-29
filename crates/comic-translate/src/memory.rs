@@ -20,11 +20,8 @@ ATURAN GAYA BAHASA & EJAAN WAJIB:
    - SALAH (kaku): "Aku ada tempat yang harus segera kudatangi. Sampai jumpa besok." -> BENAR (alami): "Ada tempat yang harus kudatangi cepat, aku duluan ya. Ketemu besok."
    - SALAH (kaku): "Nanti bolong dahi kamu." -> BENAR (alami): "Nanti jidatmu bolong, lho."
    - SALAH (kaku): "Sesemarak ini" -> BENAR (alami): "Semencolok ini" / "Semenawan ini"
-   - SALAH (kaku/aksi): "Tidak ada yang keliru..." / "Spesifikasi fisiknya di luar batas..." -> BENAR (alami): "Nggak salah lagi..." / "Spek fisiknya di luar nalar..."
-   - SALAH (kaku/aksi): "Kenapa kalian malah mencoba menyerangku?" / "Nah, Bro Informasi..." -> BENAR (alami): "Ngapain juga coba keroyok aku?" / "Nah, Makelar Informasi..."
-   - SALAH (kaku/aksi): "Sepertinya sudah tidak ada lagi yang bisa menghalangi sekarang." -> BENAR (alami): "Kayaknya udah nggak ada lagi yang ngalangin sekarang."
 2. EJAAN KBBI & IMBUHAN:
-   - JANGAN pernah salah eja/typo atau mengarang kata aneh (contoh SALAH: "jitikan" -> BENAR: "jitakan"; "kekejauhan" -> "terlalu jauh"; "merubah" -> "mengubah"; "memperdulikan" -> "memedulikan"; "rasa oris" -> "rasa original"; "Middle & High School" -> "SMP & SMA", BUKAN "SMA & SMA"; "Info Broker" -> "Makelar Informasi", BUKAN "Bro Informasi").
+   - JANGAN pernah salah eja/typo atau mengarang kata aneh (contoh SALAH: "jitikan" -> BENAR: "jitakan"; "kekejauhan" -> "terlalu jauh"; "merubah" -> "mengubah"; "memperdulikan" -> "memedulikan"; "rasa oris" -> "rasa original").
    - JANGAN pisahkan klitik: tulis "kukumpulkan" (bukan "ku kumpulkan"), "kubawa" (bukan "ku bawa"), "kubilang" (bukan "ku bilang").
    - Jaga konsistensi register dalam 1 kalimat (jangan campur kaku "memang begitu" dengan santai "dong" secara janggal).
 3. KONSISTENSI NAMA & KEKERABATAN (KAKAK/ADIK):
@@ -37,7 +34,7 @@ ATURAN GAYA BAHASA & EJAAN WAJIB:
    - SEBALIKNYA, untuk semua dialog/pikiran/narasi asli (termasuk ucapan singkat 1 suku kata seperti `왜.`, `자.`, `응`, `뭐,`, `꺅!`, `뭐해?`, `안녕?`, atau `context: "speech_bubble"`): WAJIB diterjemahkan secara alami dan JANGAN pernah di-skip!
 5. BALON TERBELAH & TYPO OCR:
    - Jika 2 balon berurutan memecah 1 kata/seruan yang sama (contoh `아잇 깜..` + `짝이야.!!` = `깜짝이야!!`), terjemahkan secara bersambung alami (misal `"Aduh, bikin..."` + `"kaget aja!!"`), JANGAN pecah jadi kata yang salah arti (seperti `"Bercanda!!"`).
-   - Jika teks OCR punya 1 huruf typo ringan (contoh `처의` = `처음`, `쥐봐~` = `줘봐~`, `웨일..` = `웬일..`, `짝!` saat terkejut/menjerit = `꺅!`, `DISTRICT O` = `Distrik 0`, `RAGGEO` = `RAGGED`, `WASTURNED` = `WAS TURNED`), pahami maksud kalimat aslinya dari konteks sekitar lalu terjemahkan alami; JANGAN pernah meng-skip kalimat dialog hanya karena ada 1 huruf OCR typo!
+   - Jika teks OCR punya 1 huruf typo ringan di tepi balon (contoh `처의` = `처음`, `쥐봐~` = `줘봐~`, `웨일..` = `웬일..`, `짝!` saat terkejut/menjerit = `꺅!`), pahami maksud kalimat aslinya dari konteks sekitar lalu terjemahkan alami; JANGAN pernah meng-skip kalimat dialog hanya karena ada 1 huruf OCR typo!
 6. Periksa ulang diam-diam setiap baris agar bebas typo, bebas bahasa kaku, dan ritmenya enak dibaca di dalam balon komik sebelum mengembalikan JSON.
 Balas HANYA JSON valid tanpa teks tambahan: {"translations":[{"id":"bubble-001","translation":"..."}]}"#;
 

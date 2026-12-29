@@ -6,8 +6,8 @@ use crate::layout::{
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use anyhow::{Context, Result};
 use comic_core::{
-    BBox, DialogueGroup, RemovalGroupReport, RemovalReport, SurfaceKind, SurfaceMap,
-    SurfaceRegion, TypesetGroupReport, TypesetReport,
+    BBox, DialogueGroup, RemovalGroupReport, RemovalReport, SurfaceMap, SurfaceRegion,
+    TypesetGroupReport, TypesetReport,
 };
 use image::RgbImage;
 use std::collections::HashMap;
@@ -19,8 +19,6 @@ pub struct TypesetConfig {
     pub font_roman: PathBuf,
     pub font_italic: PathBuf,
     pub font_bold_italic: PathBuf,
-    pub font_display: PathBuf,
-    pub font_narration: PathBuf,
     pub min_font_size: u32,
     pub max_font_size: u32,
     pub min_scale_ratio: f32,
@@ -35,10 +33,8 @@ impl Default for TypesetConfig {
             font_roman: PathBuf::from("assets/fonts/wildwords/CC Wild Words Roman.ttf"),
             font_italic: PathBuf::from("assets/fonts/wildwords/CC Wild Words Italic.ttf"),
             font_bold_italic: PathBuf::from("assets/fonts/wildwords/CC Wild Words Bold Italic.ttf"),
-            font_display: PathBuf::from("assets/fonts/pro/BarlowCondensed-ExtraBold.ttf"),
-            font_narration: PathBuf::from("assets/fonts/pro/Barlow-Bold.ttf"),
             min_font_size: 16,
-            max_font_size: 46,
+            max_font_size: 42,
             min_scale_ratio: 0.52,
             line_spacing_ratio: 0.05,
             uppercase_dialogue: true,
@@ -53,17 +49,13 @@ pub enum FontStyle {
     Roman,
     Italic,
     BoldItalic,
-    Display,
-    Narration,
 }
 
 impl FontStyle {
     pub fn from_str_lossy(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "italic" | "i" => Self::Italic,
-            "bold_italic" | "bold-italic" | "bolditalic" | "bi" | "shout" => Self::BoldItalic,
-            "display" | "impact" | "condensed" => Self::Display,
-            "narration" | "caption" | "sans" => Self::Narration,
+            "bold_italic" | "bold-italic" | "bolditalic" | "bi" => Self::BoldItalic,
             _ => Self::Roman,
         }
     }
@@ -73,8 +65,6 @@ impl FontStyle {
             Self::Roman => "roman",
             Self::Italic => "italic",
             Self::BoldItalic => "bold_italic",
-            Self::Display => "display",
-            Self::Narration => "narration",
         }
     }
 }
@@ -94,33 +84,12 @@ pub struct SingleRegionRenderParams {
     pub stroke_color: [u8; 3],
 }
 
-/// Pure-Rust Pro Scanlation Typeset Engine v6 (`ab_glyph` + role-based multi-font + Knuth-Plass
-/// balanced anti-orphan wrapping + plateau vertical centering + hard-clip + crisp artwork halo).
+/// Pure-Rust Typeset Engine v5 (`ab_glyph` + plateau vertical centering + hard-clip + UNFIT restore).
 pub struct TypesetEngine {
     cfg: TypesetConfig,
     font_roman: FontArc,
     font_italic: Option<FontArc>,
     font_bold_italic: Option<FontArc>,
-    font_display: Option<FontArc>,
-    font_narration: Option<FontArc>,
-}
-
-fn load_optional_font(path: &Path, roman_path: &Path, rel_fallback: &str) -> Option<FontArc> {
-    if let Ok(b) = std::fs::read(path) {
-        if let Ok(f) = FontArc::try_from_vec(b) {
-            return Some(f);
-        }
-    }
-    // Resolve relative to `assets/fonts` ancestor of `roman_path` (works regardless of CWD)
-    if let Some(fonts_root) = roman_path.parent().and_then(|p| p.parent()) {
-        let candidate = fonts_root.join(rel_fallback);
-        if let Ok(b) = std::fs::read(&candidate) {
-            if let Ok(f) = FontArc::try_from_vec(b) {
-                return Some(f);
-            }
-        }
-    }
-    None
 }
 
 impl TypesetEngine {
@@ -129,33 +98,17 @@ impl TypesetEngine {
             .with_context(|| format!("failed to read font {}", cfg.font_roman.display()))?;
         let font_roman = FontArc::try_from_vec(roman_bytes)
             .map_err(|_| anyhow::anyhow!("invalid TrueType font {}", cfg.font_roman.display()))?;
-        let font_italic = load_optional_font(
-            &cfg.font_italic,
-            &cfg.font_roman,
-            "wildwords/CC Wild Words Italic.ttf",
-        );
-        let font_bold_italic = load_optional_font(
-            &cfg.font_bold_italic,
-            &cfg.font_roman,
-            "wildwords/CC Wild Words Bold Italic.ttf",
-        );
-        let font_display = load_optional_font(
-            &cfg.font_display,
-            &cfg.font_roman,
-            "pro/BarlowCondensed-ExtraBold.ttf",
-        );
-        let font_narration = load_optional_font(
-            &cfg.font_narration,
-            &cfg.font_roman,
-            "pro/Barlow-Bold.ttf",
-        );
+        let font_italic = std::fs::read(&cfg.font_italic)
+            .ok()
+            .and_then(|b| FontArc::try_from_vec(b).ok());
+        let font_bold_italic = std::fs::read(&cfg.font_bold_italic)
+            .ok()
+            .and_then(|b| FontArc::try_from_vec(b).ok());
         Ok(Self {
             cfg,
             font_roman,
             font_italic,
             font_bold_italic,
-            font_display,
-            font_narration,
         })
     }
 
@@ -167,12 +120,6 @@ impl TypesetEngine {
                 .as_ref()
                 .or(self.font_italic.as_ref())
                 .unwrap_or(&self.font_roman),
-            FontStyle::Display => self
-                .font_display
-                .as_ref()
-                .or(self.font_bold_italic.as_ref())
-                .unwrap_or(&self.font_roman),
-            FontStyle::Narration => self.font_narration.as_ref().unwrap_or(&self.font_roman),
             FontStyle::Roman => &self.font_roman,
         }
     }
@@ -233,16 +180,12 @@ impl TypesetEngine {
                 continue;
             };
 
-            let font_style = choose_bubble_font_style(group, surface);
-            let font = self.select_font(font_style);
-            let is_italic_style = matches!(font_style, FontStyle::Italic | FontStyle::BoldItalic);
-
             let raw_text = if self.cfg.uppercase_dialogue {
                 group.translation.trim().to_uppercase()
             } else {
                 group.translation.trim().to_string()
             };
-            let display_text = sanitize_text_for_font(font, &raw_text);
+            let display_text = sanitize_text_for_font(&self.font_roman, &raw_text);
 
             // Determine available layout box (prefer enclosed bubble interior with safe inner margin)
             let layout_box = if surface.is_enclosed {
@@ -260,19 +203,18 @@ impl TypesetEngine {
                 safe_unenclosed_layout_box(reference, group, groups, surface)
             };
 
-            // Estimate source line height for min_scale_ratio floor (cap higher for Display headlines)
-            let line_h_cap = if font_style == FontStyle::Display { 52.0 } else { 38.0 };
+            // Estimate source line height for min_scale_ratio floor (cap at 38px so a tall
+            // single-box detection never forces an unplayable min font size).
             let avg_src_line_h = if !group.region_bboxes.is_empty() {
                 let sum: i32 = group.region_bboxes.iter().map(|b| b.height).sum();
-                (sum as f32 / group.region_bboxes.len() as f32).clamp(14.0, line_h_cap)
+                (sum as f32 / group.region_bboxes.len() as f32).clamp(14.0, 38.0)
             } else {
-                (group.bbox.height as f32).clamp(16.0, line_h_cap)
+                (group.bbox.height as f32).clamp(16.0, 36.0)
             };
             let min_fs = ((avg_src_line_h * self.cfg.min_scale_ratio).round() as u32)
                 .max(self.cfg.min_font_size.min(12))
                 .min(self.cfg.max_font_size);
-            let scale_boost = if font_style == FontStyle::Display { 1.28 } else { 1.12 };
-            let mut max_fs = ((avg_src_line_h * scale_boost).round() as u32)
+            let mut max_fs = ((avg_src_line_h * 1.12).round() as u32)
                 .clamp(min_fs, self.cfg.max_font_size);
             // When an enclosed speech bubble is spacious (e.g. Korean manhwa bubbles whose raw
             // Hangul line height is small relative to the oval), let the font scale comfortably
@@ -285,7 +227,7 @@ impl TypesetEngine {
                 max_fs = max_fs.max(bubble_fs_cap).clamp(min_fs, self.cfg.max_font_size);
             }
 
-            let mut colors = extract_source_colors(reference, group.bbox, surface);
+            let colors = extract_source_colors(reference, group.bbox, surface);
 
             // Anchor: plateau vertical-band center when enclosed, otherwise group center
             let (anchor_cx, anchor_cy) = if surface.is_enclosed {
@@ -294,10 +236,10 @@ impl TypesetEngine {
                 (layout_box.center_x() as f32, layout_box.center_y() as f32)
             };
 
-            let contour_fit = if surface.is_enclosed && font_style != FontStyle::Narration {
+            let contour_fit = if surface.is_enclosed {
                 surface.interior_mask.as_deref().and_then(|mask| {
                     crate::layout::fit_text_in_bubble_contour(
-                        font,
+                        &self.font_roman,
                         &display_text,
                         surface.interior_bbox,
                         mask,
@@ -313,7 +255,7 @@ impl TypesetEngine {
 
             let fitted = contour_fit.or_else(|| {
                 fit_text_in_box(
-                    font,
+                    &self.font_roman,
                     &display_text,
                     layout_box.width as f32,
                     layout_box.height as f32,
@@ -337,25 +279,17 @@ impl TypesetEngine {
                     text_color: colors.text_rgb,
                     stroke_width: colors.stroke_width,
                     stroke_fill: colors.stroke_rgb,
-                    italic: is_italic_style,
+                    italic: false,
                     editor_alignment: "center".to_string(),
                     editor_line_spacing: self.cfg.line_spacing_ratio,
                 });
                 continue;
             };
 
-            // Scale halo stroke thickness smoothly with font size on artwork/display text so thick
-            // pro Kiryuu/Lumoscomic outlines never look thin on big titles or blobby on tiny notes.
-            if colors.stroke_width >= 3 {
-                colors.stroke_width = ((layout.font_size as f32 * 0.14).round() as u32).clamp(3, 5);
-            }
-
             let clip_box = if surface.is_enclosed {
                 surface.interior_bbox
             } else {
-                // Leave room for the circular outer halo stroke so edges are never sliced flat!
-                let halo_pad = (colors.stroke_width as i32) + 2;
-                layout_box.expand(halo_pad, halo_pad, w, h)
+                layout_box
             };
             let eroded_clip_owned: Option<Vec<u8>> = if self.cfg.hard_clip && surface.is_enclosed {
                 surface.interior_mask.as_deref().and_then(|m| {
@@ -394,7 +328,7 @@ impl TypesetEngine {
 
             let changed = draw_fitted_lines(
                 &mut out,
-                font,
+                &self.font_roman,
                 &layout.lines,
                 layout.font_size,
                 layout.line_height,
@@ -423,7 +357,7 @@ impl TypesetEngine {
                 text_color: colors.text_rgb,
                 stroke_width: colors.stroke_width,
                 stroke_fill: colors.stroke_rgb,
-                italic: is_italic_style,
+                italic: false,
                 editor_alignment: "center".to_string(),
                 editor_line_spacing: self.cfg.line_spacing_ratio,
             });
@@ -578,81 +512,8 @@ fn erode_mask_2px(mask: &[u8], mw: usize, mh: usize) -> Vec<u8> {
     }
 }
 
-/// Choose ONE unified pro-scanlation font per dialogue group (never mixes fonts inside 1 bubble):
-/// - `Display` (`BarlowCondensed-ExtraBold`): floating commentary/titles/intros over artwork,
-///   episode headers, dramatic callouts (`"SI KUDA LIAR DARI DISTRIK 0"`, `EPISODE 1: ...`).
-/// - `Narration` (`Barlow-Bold`): rectangular narration caption boxes (`solidity >= 0.90`)
-///   and `TO BE CONTINUED / BERSAMBUNG!`.
-/// - `BoldItalic` (`CC Wild Words Bold Italic`): loud shouts, battle yells, intense exclamations (`!!`, `?!`, short yell `!`).
-/// - `Italic` (`CC Wild Words Italic`): inner thoughts / contemplative monologues (`...`).
-/// - `Roman` (`CC Wild Words Roman`): standard comic speech dialogue.
-fn choose_bubble_font_style(group: &DialogueGroup, surface: &SurfaceRegion) -> FontStyle {
-    let src_up = group.text.trim().to_ascii_uppercase();
-    let tl_trim = group.translation.trim();
-    let tl_up = tl_trim.to_ascii_uppercase();
-
-    // 1. "TO BE CONTINUED!" / "BERSAMBUNG!" editorial footer
-    if src_up.contains("TO BE CONTINUED") || tl_up.contains("BERSAMBUNG") {
-        return FontStyle::Narration;
-    }
-
-    // 2. Episode title / location / dramatic floating display text over artwork
-    let is_episode_or_banner = src_up.starts_with("EPISODE ")
-        || tl_up.starts_with("EPISODE ")
-        || src_up.starts_with("CHAPTER ")
-        || tl_up.starts_with("CHAPTER ")
-        || src_up.starts_with("PROLOGUE");
-    if is_episode_or_banner {
-        return FontStyle::Display;
-    }
-    if matches!(surface.kind, SurfaceKind::Artwork | SurfaceKind::OrnateFrame) {
-        return FontStyle::Display;
-    }
-
-    // 3. Clean rectangular narration box (enclosed high-solidity box, not an oval speech bubble)
-    if surface.is_enclosed {
-        if let Some(ref mask) = surface.interior_mask {
-            let ib = surface.interior_bbox;
-            let area = (ib.width.max(1) as usize) * (ib.height.max(1) as usize);
-            if mask.len() == area && area >= 2500 {
-                let filled = mask.iter().filter(|&&v| v > 0).count();
-                let solidity = filled as f32 / area as f32;
-                let has_speech_punct = tl_trim.contains('?') || tl_trim.contains('!');
-                if solidity >= 0.91 && !has_speech_punct {
-                    return FontStyle::Narration;
-                }
-            }
-        }
-    }
-
-    // 4. High-energy action shouts / yelling exclamations
-    let char_len = tl_trim.chars().count();
-    let is_intense_shout = tl_trim.contains("!!")
-        || tl_trim.contains("?!")
-        || tl_trim.contains("!?")
-        || (char_len <= 32
-            && (tl_trim.ends_with('!') || tl_trim.ends_with('—') || tl_trim.ends_with('-'))
-            && (src_up.ends_with('!') || src_up.ends_with('—') || src_up.ends_with('-')));
-    if is_intense_shout {
-        return FontStyle::BoldItalic;
-    }
-
-    // 5. Inner thoughts / monologues (trailing/leading ellipsis without loud shouting)
-    let is_contemplative_thought = !tl_trim.contains('!')
-        && (tl_trim.starts_with("...")
-            || tl_trim.ends_with("...")
-            || tl_trim.ends_with("…")
-            || (!surface.is_enclosed && src_up.ends_with("..")));
-    if is_contemplative_thought && char_len >= 12 {
-        return FontStyle::Italic;
-    }
-
-    FontStyle::Roman
-}
-
-/// Expand an unenclosed dialogue group's `bbox` cautiously without crossing into sibling dialogue
-/// boxes (6px gap) or dark bubble outlines on light surfaces. Artwork display boxes get slightly
-/// more headroom (+22px X, +12px Y) so condensed headlines & halos fit cleanly.
+/// Expand an unenclosed dialogue group's `bbox` cautiously (at most +14px X, +8px Y) without
+/// crossing into sibling dialogue boxes (6px gap) or dark bubble outlines on light surfaces.
 fn safe_unenclosed_layout_box(
     reference: &RgbImage,
     group: &DialogueGroup,
@@ -662,9 +523,6 @@ fn safe_unenclosed_layout_box(
     let (w, h) = reference.dimensions();
     let base = group.bbox.clamp(w, h);
     let check_dark_border = !surface.is_dark && surface.safe_for_flat_fill;
-    let is_artwork = matches!(surface.kind, SurfaceKind::Artwork | SurfaceKind::OrnateFrame);
-    let max_pad_x = if is_artwork { 22 } else { 14 };
-    let max_pad_y = if is_artwork { 12 } else { 8 };
 
     let siblings: Vec<BBox> = all_groups
         .iter()
@@ -725,7 +583,7 @@ fn safe_unenclosed_layout_box(
     let mut y1 = base.y;
     let mut y2 = base.bottom();
 
-    for _ in 0..max_pad_x {
+    for _ in 0..14 {
         if x1 <= 0 {
             break;
         }
@@ -736,7 +594,7 @@ fn safe_unenclosed_layout_box(
         }
         x1 = nx;
     }
-    for _ in 0..max_pad_x {
+    for _ in 0..14 {
         if x2 >= w as i32 {
             break;
         }
@@ -747,7 +605,7 @@ fn safe_unenclosed_layout_box(
         }
         x2 = nx;
     }
-    for _ in 0..max_pad_y {
+    for _ in 0..8 {
         if y1 <= 0 {
             break;
         }
@@ -758,7 +616,7 @@ fn safe_unenclosed_layout_box(
         }
         y1 = ny;
     }
-    for _ in 0..max_pad_y {
+    for _ in 0..8 {
         if y2 >= h as i32 {
             break;
         }
@@ -996,88 +854,5 @@ mod tests {
                 "unexpected missing glyph for {ch:?}"
             );
         }
-    }
-
-    #[test]
-    fn chooses_pro_font_style_per_bubble_role() {
-        let font_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/fonts/wildwords/CC Wild Words Roman.ttf");
-        let engine = TypesetEngine::load(TypesetConfig {
-            font_roman: font_path,
-            ..Default::default()
-        })
-        .unwrap();
-        assert!(engine.font_italic.is_some());
-        assert!(engine.font_bold_italic.is_some());
-        assert!(engine.font_display.is_some());
-        assert!(engine.font_narration.is_some());
-
-        let mk_group = |src: &str, tl: &str| DialogueGroup {
-            id: "b1".into(),
-            text: src.into(),
-            translation: tl.into(),
-            bbox: BBox::new(0, 0, 200, 80),
-            region_ids: vec![],
-            region_bboxes: vec![],
-            confidence: 0.99,
-            is_promo: false,
-            is_sfx: false,
-        };
-        let oval_surface = SurfaceRegion {
-            group_id: "b1".into(),
-            kind: SurfaceKind::FlatLightBubble,
-            fill_rgb: [255, 255, 255],
-            is_dark: false,
-            is_enclosed: true,
-            safe_for_flat_fill: true,
-            eligible_for_lama: false,
-            interior_bbox: BBox::new(0, 0, 200, 120),
-            interior_mask: None,
-        };
-        let art_surface = SurfaceRegion {
-            kind: SurfaceKind::Artwork,
-            is_enclosed: false,
-            safe_for_flat_fill: false,
-            eligible_for_lama: true,
-            ..oval_surface.clone()
-        };
-        let rect_surface = SurfaceRegion {
-            interior_bbox: BBox::new(0, 0, 200, 80),
-            interior_mask: Some(vec![255u8; 200 * 80]),
-            ..oval_surface.clone()
-        };
-
-        assert_eq!(
-            choose_bubble_font_style(&mk_group("THE WILD HORSE OF DISTRICT 0", "Si Kuda Liar dari Distrik 0"), &art_surface),
-            FontStyle::Display
-        );
-        assert_eq!(
-            choose_bubble_font_style(&mk_group("EPISODE 1 WILD HORSE", "Episode 1 Kuda Liar"), &oval_surface),
-            FontStyle::Display
-        );
-        assert_eq!(
-            choose_bubble_font_style(&mk_group("TO BE CONTINUED!", "Bersambung!"), &oval_surface),
-            FontStyle::Narration
-        );
-        assert_eq!(
-            choose_bubble_font_style(&mk_group("TO REACH THE TOP.", "Untuk mencapai puncak."), &rect_surface),
-            FontStyle::Narration
-        );
-        assert_eq!(
-            choose_bubble_font_style(&mk_group("YOU SON OF A—", "Dasar keparat—"), &oval_surface),
-            FontStyle::BoldItalic
-        );
-        assert_eq!(
-            choose_bubble_font_style(&mk_group("WHAT THE...?!", "Apa-apaan ini?!"), &oval_surface),
-            FontStyle::BoldItalic
-        );
-        assert_eq!(
-            choose_bubble_font_style(&mk_group("THERE'S NO MISTAKE...", "Nggak salah lagi..."), &oval_surface),
-            FontStyle::Italic
-        );
-        assert_eq!(
-            choose_bubble_font_style(&mk_group("I KNOW.", "Aku tahu."), &oval_surface),
-            FontStyle::Roman
-        );
     }
 }
