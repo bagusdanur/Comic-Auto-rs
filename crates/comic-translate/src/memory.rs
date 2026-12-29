@@ -28,7 +28,7 @@ ATURAN GAYA BAHASA & EJAAN WAJIB:
    - Ikuti Canonical terminology & matriks relasi karakter secara MUTLAK. JANGAN pernah menukar Kakak vs Adik atau menerjemahkan nama karakter yang mirip kata benda secara harfiah (misal `주인` = `Ju-in`, bukan "pemilik"/"Tuan").
 4. KAPAN WAJIB MENGEMBALIKAN "__SKIP__" (BIARKAN GAMBAR ASLI UTUH):
    - Kembalikan tepat `"__SKIP__"` untuk teks yang BUKAN dialog/narasi cerita:
-     a) Nama kontak atau teks UI di layar HP/telepon yang berdiri sendiri tanpa kalimat ucapan (misal nama kontak "서아" / "김서아" di layar HP saat menyimpan/mengedit kontak, jam, sinyal, tombol telepon),
+     a) Nama kontak atau teks UI berbahasa Inggris/Latin di layar HP/telepon yang huruf/ejaannya sudah sama persis tanpa perlu diterjemahkan (misal "Seo-ah" / "Kim Seo-ah" / jam / sinyal / tombol UI Latin). SEBALIKNYA, jika nama kontak/teks layar HP masih beraksara Korea/Jepang/Mandarin (misal `서아`, `김서아`), TETAP romanisasi/terjemahkan secara akurat sesuai glosarium (`Seo-ah`, `Kim Seo-ah`) agar terbaca oleh pembaca Indonesia!
      b) Papan nama jalan, halte bus, stasiun, nomor/jadwal bus, poster dinding/polisi, spanduk iklan toko (`WINE BIG SALE`), kemasan makanan/rokok (`Potato Chips`), kredit pembuat (`글/... 그림/...`), atau teks latar kecil dengan `context: "floating_or_ui"`,
      c) SFX suara latar dekoratif di luar balon bicara (`두근`, `스윽`, `후다담`, `저벅`, `흔들`, `힐끔`).
    - SEBALIKNYA, untuk semua dialog/pikiran/narasi asli (termasuk ucapan singkat 1 suku kata seperti `왜.`, `자.`, `응`, `뭐,`, `꺅!`, `뭐해?`, `안녕?`, atau `context: "speech_bubble"`): WAJIB diterjemahkan secara alami dan JANGAN pernah di-skip!

@@ -494,6 +494,20 @@ impl TranslationClient {
             }
         }
 
+        // Final English/Latin no-op guard: if source is already Latin (not Korean/Japanese/Chinese)
+        // and the translated Indonesian text has identical letters/digits (e.g. "Kim Seo-ah" -> "Kim Seo-ah",
+        // "Seo-ah" -> "Seo-ah", "OK" -> "OK", "Haha" -> "Haha"), clear translation so the original crisp
+        // artwork/phone UI is preserved untouched without unnecessary erasure & redraw.
+        for g in groups.iter_mut() {
+            if !g.is_promo
+                && !g.translation.trim().is_empty()
+                && is_identical_latin_output(&g.text, &g.translation)
+            {
+                g.translation.clear();
+                g.is_sfx = true;
+            }
+        }
+
         let seconds = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
         Ok(TranslationResult {
             provider: provider.as_str().to_string(),
@@ -535,7 +549,7 @@ impl TranslationClient {
              1. Terasa 100% luwes, alami, dan hidup seperti percakapan pembaca Webtoon Indonesia — ubah kata kaku/baku jadi santai alami ('ponsel'->'HP', 'Sedang apa?'->'Lagi ngapain?', 'kerja paruh waktu'/'Alba'->'kerja part-time'/'shift', 'Sepertinya'->'Kayaknya', 'Sampai jumpa besok'->'Ketemu besok', 'dahi'->'jidat', 'Sesemarak ini'->'Semencolok/Semenawan ini').\n\
              2. Perbaiki semua typo & ejaan KBBI ('jitikan'->'jitakan', 'merubah'->'mengubah', 'memperdulikan'->'memedulikan'), dan pastikan 2 balon berurutan yang memecah 1 kata/seruan bersambung alami (misal `아잇 깜..` + `짝이야.!!` = `깜짝이야!!` -> `'Aduh, bikin...'` + `'kaget aja!!'`, BUKAN `'Bercanda!!'`).\n\
              3. JANGAN pernah mengubah nama karakter dari glosarium, JANGAN membalik makna, dan JANGAN menukar Kakak/Adik.\n\
-             4. Kembalikan \"__SKIP__\" HANYA jika item benar-benar BUKAN dialog (nama kontak berdiri sendiri di layar HP seperti '서아'/'김서아', poster dinding, papan jalan/halte, kemasan snack, kredit pembuat, atau SFX latar). DILARANG KERAS meng-skip kalimat dialog/pikiran asli walaupun ada 1 huruf typo OCR!\n\
+             4. Kembalikan \"__SKIP__\" HANYA jika item benar-benar BUKAN dialog yang perlu diubah (nama Latin/Inggris di layar HP yang ejaannya sudah sama persis, poster dinding, papan jalan/halte, kemasan snack, kredit pembuat, atau SFX latar). Untuk nama kontak dalam huruf Korea/Jepang/Mandarin (misal '서아'->'Seo-ah', '김서아'->'Kim Seo-ah') TETAP terjemahkan/romanisasi akurat agar pembaca Indonesia bisa membacanya! DILARANG KERAS meng-skip kalimat dialog/pikiran asli walaupun ada 1 huruf typo OCR!\n\
              5. Jika draf sudah sangat alami, pertahankan apa adanya.\n\
              Glosarium wajib:\n{terms_block}\n\
              Balas HANYA JSON valid: {{\"translations\":[{{\"id\":\"...\",\"translation\":\"...\"}}]}}\n\n\
@@ -940,12 +954,11 @@ fn group_avg_line_h(g: &DialogueGroup) -> f32 {
     }
 }
 
-/// Deterministic detector for standalone phone-screen contact headers / nametags
-/// (e.g. tilted bare `서아` or `김서아` on a phone contact card without any sentence punctuation).
-/// Triggers ONLY when `text` is a single unpunctuated token matching a known character name in
-/// `glossary` / `memory.terminology` AND sits on a large/tilted UI box (`avg_line_h >= 62.0`)
-/// or outside a speech bubble (`!is_enclosed`). Never triggers on punctuated/vocative dialogue
-/// like `"김서아."`, `"서아야 안녕!"`, or `"어?서주인?"`.
+/// Deterministic detector for standalone Latin phone-screen contact headers / nametags
+/// (e.g. `Seo-ah`, `Kim Seo-ah` on an English RAW phone screen).
+/// For Korean/Japanese/Chinese RAWs (`contains_source_cjk_script == true`), we WANT phone contact
+/// names accurately romanized (`서아` -> `Seo-ah`, `김서아` -> `Kim Seo-ah`) so Indonesian readers
+/// can read them; for English/Latin RAWs where the spelling is already identical, leave them untouched!
 pub fn is_standalone_phone_contact_name(
     text: &str,
     avg_line_h: f32,
@@ -954,7 +967,7 @@ pub fn is_standalone_phone_contact_name(
     memory: &ComicMemory,
 ) -> bool {
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.split_whitespace().count() != 1 {
+    if trimmed.is_empty() || contains_source_cjk_script(trimmed) {
         return false;
     }
     let has_punct = trimmed
@@ -963,21 +976,43 @@ pub fn is_standalone_phone_contact_name(
     if has_punct {
         return false;
     }
-    let char_count = trimmed.chars().count();
-    if !(2..=5).contains(&char_count) {
+    let word_count = trimmed.split_whitespace().count();
+    if !(1..=3).contains(&word_count) {
         return false;
     }
-    let is_known_term = glossary.contains_key(trimmed)
-        || memory.terminology.contains_key(trimmed)
-        || glossary.keys().any(|k| k.eq_ignore_ascii_case(trimmed))
+    let is_known_term = glossary.keys().any(|k| k.eq_ignore_ascii_case(trimmed))
+        || glossary.values().any(|v| v.eq_ignore_ascii_case(trimmed))
         || memory
             .terminology
             .keys()
-            .any(|k| k.eq_ignore_ascii_case(trimmed));
+            .any(|k| k.eq_ignore_ascii_case(trimmed))
+        || memory
+            .terminology
+            .values()
+            .any(|v| v.eq_ignore_ascii_case(trimmed));
     if !is_known_term {
         return false;
     }
-    !is_enclosed || avg_line_h >= 62.0
+    !is_enclosed || avg_line_h >= 40.0
+}
+
+/// Returns `true` when source text is already Latin/ASCII (not Korean/Japanese/Chinese) and the
+/// translated Indonesian output has identical letters/digits (e.g. English `"Kim Seo-ah"` ->
+/// `"Kim Seo-ah"`, `"OK"` -> `"OK"`, `"Potato Chips"` -> `"Potato Chips"`), so we skip erasing
+/// and redrawing identical artwork text!
+pub fn is_identical_latin_output(src: &str, tl: &str) -> bool {
+    if contains_source_cjk_script(src) {
+        return false;
+    }
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    };
+    let ns = norm(src);
+    let nt = norm(tl);
+    !ns.is_empty() && ns == nt
 }
 
 /// Returns `true` when a group is clearly real comic dialogue/thought that MUST NOT be silently
@@ -1318,11 +1353,19 @@ mod tests {
         mem.terminology.insert("서아".into(), "Seo-ah".into());
         mem.terminology.insert("김서아".into(), "Kim Seo-ah".into());
         let empty_glossary = HashMap::new();
-        assert!(is_standalone_phone_contact_name("서아", 76.0, true, &empty_glossary, &mem));
-        assert!(is_standalone_phone_contact_name("김서아", 101.0, true, &empty_glossary, &mem));
-        assert!(!is_standalone_phone_contact_name("김서아.", 45.0, true, &empty_glossary, &mem));
-        assert!(!is_standalone_phone_contact_name("서아야 안녕!", 42.0, true, &empty_glossary, &mem));
-        assert!(!is_standalone_phone_contact_name("뛰지마", 28.0, true, &empty_glossary, &mem));
+        // Korean/CJK contact headers MUST be translated/romanized (NOT skipped)
+        assert!(!is_standalone_phone_contact_name("서아", 76.0, true, &empty_glossary, &mem));
+        assert!(!is_standalone_phone_contact_name("김서아", 101.0, true, &empty_glossary, &mem));
+        // English/Latin contact headers whose letters are already Latin MUST be skipped
+        assert!(is_standalone_phone_contact_name("Seo-ah", 45.0, true, &empty_glossary, &mem));
+        assert!(is_standalone_phone_contact_name("Kim Seo-ah", 48.0, true, &empty_glossary, &mem));
+        assert!(!is_standalone_phone_contact_name("Kim Seo-ah!", 45.0, true, &empty_glossary, &mem));
+        // Identical Latin no-op guard (EN->ID same letters = untouched, CJK or changed EN->ID = render)
+        assert!(is_identical_latin_output("Kim Seo-ah", "Kim Seo-ah"));
+        assert!(is_identical_latin_output("SEO-AH", "Seo-ah"));
+        assert!(is_identical_latin_output("OK!", "Ok."));
+        assert!(!is_identical_latin_output("WHY?", "Kenapa?"));
+        assert!(!is_identical_latin_output("서아", "Seo-ah"));
     }
 
     #[test]
