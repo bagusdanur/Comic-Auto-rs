@@ -49,7 +49,27 @@ fn classify_group_surface(img: &RgbImage, group: &DialogueGroup) -> SurfaceRegio
     let border_std = sample_border_luma_std(img, bbox);
     let interior_white = sample_interior_white_fraction(img, bbox);
 
-    // Try enclosed light bubble flood-fill first.
+    // 0. Try enclosed tinted/gray UI chat bubble FIRST (e.g. light-gray RGB ~231 chat bubble
+    //    sitting on a pure-white #FFFFFF phone screen, or pastel KakaoTalk/iMessage/WhatsApp bubble).
+    //    Because `grow_enclosed_light_bubble` accepts min_ch >= 215, it would otherwise flood
+    //    right out of a gray chat bubble into the entire white phone screen!
+    if (165.0..=244.0).contains(&fill_luma) && border_std <= 28.0 {
+        if let Some((interior_bbox, mask)) = grow_enclosed_tinted_bubble(img, bbox, fill_rgb) {
+            return SurfaceRegion {
+                group_id: group.id.clone(),
+                kind: SurfaceKind::FlatLightBubble,
+                fill_rgb,
+                is_dark: false,
+                is_enclosed: true,
+                safe_for_flat_fill: true,
+                eligible_for_lama: false,
+                interior_bbox,
+                interior_mask: Some(mask),
+            };
+        }
+    }
+
+    // Try enclosed light bubble flood-fill next.
     // Note: when OCR bbox sits right against a black bubble border (e.g. diagonal hexagon tip
     // or jagged shout spike), `border_std` exceeds 36 even though the bubble interior is pure white
     // (`interior_white >= 0.48`). Always attempt bounded flood-fill in that case too!
@@ -147,6 +167,100 @@ fn classify_group_surface(img: &RgbImage, group: &DialogueGroup) -> SurfaceRegio
     }
 }
 
+/// Enclosed tinted/gray UI chat bubble flood-fill (e.g. `#E7E6EB` gray chat pill on a `#FFFFFF`
+/// phone screen, or pastel yellow/green/blue chat bubble). Uses tight color matching (`+-12` per
+/// channel around `seed_rgb`) so it stops strictly at the rounded chat bubble boundary and NEVER
+/// leaks out onto the surrounding phone screen or header icons.
+fn grow_enclosed_tinted_bubble(
+    img: &RgbImage,
+    bbox: BBox,
+    seed_rgb: [u8; 3],
+) -> Option<(BBox, Vec<u8>)> {
+    let (img_w, img_h) = img.dimensions();
+    let pad_x = (bbox.width).clamp(120, 260);
+    let pad_y = (bbox.height * 2).clamp(90, 180);
+    let crop_box = bbox.expand(pad_x, pad_y, img_w, img_h);
+    if crop_box.width < 16 || crop_box.height < 16 {
+        return None;
+    }
+
+    let (sr, sg, sb) = (seed_rgb[0] as i32, seed_rgb[1] as i32, seed_rgb[2] as i32);
+    let pred = |r: u8, g: u8, b: u8| -> bool {
+        (r as i32 - sr).abs() <= 12 && (g as i32 - sg).abs() <= 12 && (b as i32 - sb).abs() <= 12
+    };
+    let (mask, count, touches_edge) = flood_fill_around_bbox(img, crop_box, bbox, pred);
+    if count < 400 || touches_edge {
+        return None;
+    }
+    let (tight_bbox, tight_mask) = crop_mask_to_tight_bbox(crop_box, &mask)?;
+    let tight_area = (tight_bbox.width.max(1) as f64) * (tight_bbox.height.max(1) as f64);
+    let solidity = count as f64 / tight_area;
+    if tight_bbox.width < bbox.width + 12
+        || tight_bbox.height < bbox.height + 10
+        || tight_bbox.height > bbox.height * 4 + 100
+        || tight_bbox.width > 460
+        || solidity < 0.56
+        || mask_bbox_coverage(tight_bbox, &tight_mask, bbox) < 0.72
+    {
+        return None;
+    }
+    // Verify the bubble actually sits on a contrasting backdrop outside its perimeter
+    // (e.g. brighter white phone screen around a gray chat pill), not inside a slightly noisy wall.
+    let mut outside_contrast = 0usize;
+    let mut outside_total = 0usize;
+    let mw = tight_bbox.width as usize;
+    let mh = tight_bbox.height as usize;
+    for ly in (0..mh).step_by(3) {
+        for lx in (0..mw).step_by(3) {
+            if tight_mask[ly * mw + lx] == 0 {
+                continue;
+            }
+            let on_edge = lx == 0
+                || ly == 0
+                || lx + 1 >= mw
+                || ly + 1 >= mh
+                || tight_mask[ly * mw + (lx - 1)] == 0
+                || tight_mask[ly * mw + (lx + 1)] == 0
+                || tight_mask[(ly - 1) * mw + lx] == 0
+                || tight_mask[(ly + 1) * mw + lx] == 0;
+            if !on_edge {
+                continue;
+            }
+            let gx = tight_bbox.x + lx as i32;
+            let gy = tight_bbox.y + ly as i32;
+            for (dx, dy) in [(-6, 0), (6, 0), (0, -6), (0, 6)] {
+                let nx = gx + dx;
+                let ny = gy + dy;
+                if nx < 0 || ny < 0 || nx >= img_w as i32 || ny >= img_h as i32 {
+                    continue;
+                }
+                let nlx = nx - tight_bbox.x;
+                let nly = ny - tight_bbox.y;
+                let inside = nlx >= 0
+                    && nly >= 0
+                    && (nlx as usize) < mw
+                    && (nly as usize) < mh
+                    && tight_mask[(nly as usize) * mw + (nlx as usize)] > 0;
+                if inside {
+                    continue;
+                }
+                let p = img.get_pixel(nx as u32, ny as u32);
+                let d = (p[0] as i32 - sr).abs()
+                    + (p[1] as i32 - sg).abs()
+                    + (p[2] as i32 - sb).abs();
+                outside_total += 1;
+                if d >= 38 {
+                    outside_contrast += 1;
+                }
+            }
+        }
+    }
+    if outside_total < 16 || outside_contrast * 100 < outside_total * 60 {
+        return None;
+    }
+    Some((tight_bbox, tight_mask))
+}
+
 /// Enclosed light bubble growth matching `enclosed_bubble.py` rules:
 /// 1. Strict pass: `min(R,G,B) >= 215 && peak_to_peak <= 35`
 /// 2. Guarded gradient expansion: `min(R,G,B) >= 188 && peak_to_peak <= 62`
@@ -226,6 +340,16 @@ fn grow_enclosed_light_bubble(img: &RgbImage, bbox: BBox) -> Option<(BBox, Vec<u
     // Verify the hole-filled mask covers the bulk of the OCR text bbox (allows rectangular OCR
     // corners to slightly clip diagonal/spiky bubble borders while still rejecting Swiss-cheese halos).
     if mask_bbox_coverage(tight_bbox, &tight_mask, bbox) < 0.72 {
+        return None;
+    }
+    // Reject huge off-center background board/wall flood-fills (e.g. `COFFEE` or `BEVERAGE`
+    // heading sitting at the very top/bottom edge of a tall beige cafe menu board, where the
+    // flooded board is >12x text area and its vertical center drifts >2.5x text height + 35px away).
+    if (chosen_count as f64) > text_area * 12.0
+        && tight_bbox.height > bbox.height * 6
+        && tight_bbox.height > 200
+        && (tight_bbox.center_y() - bbox.center_y()).abs() > (bbox.height as f64) * 2.5 + 35.0
+    {
         return None;
     }
     // Reject white-cloud / bright-sky flood-fill leaks (e.g. a translucent white caption strip
@@ -1149,6 +1273,55 @@ mod tests {
         assert!(
             grow_enclosed_light_bubble(&img, text_box).is_none(),
             "white cloud surrounded by bright blue sky must NOT be classified as enclosed bubble"
+        );
+    }
+
+    #[test]
+    fn encloses_gray_chat_bubble_on_white_phone_screen_without_leaking() {
+        // Reproduces My Experience ch.1 strip 005: gray chat bubble (231,230,235) sitting on
+        // a pure white (255,255,255) phone screen. Must enclose ONLY the gray chat pill (~280x96),
+        // NEVER leaking out onto the white phone screen!
+        let mut img = RgbImage::from_pixel(600, 400, Rgb([255, 255, 255]));
+        for y in 160..256 {
+            for x in 80..360 {
+                img.put_pixel(x, y, Rgb([231, 230, 235]));
+            }
+        }
+        let g = DialogueGroup {
+            id: "chat-1".into(),
+            text: "Thanks for walking me home today. Take care~".into(),
+            translation: "Makasih udah antar aku pulang hari ini. Hati-hati ya~".into(),
+            bbox: BBox::new(110, 185, 211, 46),
+            region_ids: vec!["r1".into()],
+            region_bboxes: vec![BBox::new(110, 185, 211, 46)],
+            confidence: 0.98,
+            is_promo: false,
+            is_sfx: false,
+        };
+        let surf = classify_group_surface(&img, &g);
+        assert!(surf.is_enclosed, "gray chat bubble must be enclosed");
+        assert!(
+            surf.interior_bbox.width <= 290 && surf.interior_bbox.height <= 105,
+            "gray chat bubble must NOT leak onto white phone screen: {:?}",
+            surf.interior_bbox
+        );
+        assert_eq!(surf.fill_rgb, [231, 230, 235]);
+    }
+
+    #[test]
+    fn rejects_off_center_cafe_menu_board_flood() {
+        // Reproduces My Experience ch.1 strip 008 cafe menu: `COFFEE` (80x20) at top edge
+        // of a tall beige menu board (190x340). Must NOT classify the whole menu board as a bubble!
+        let mut img = RgbImage::from_pixel(400, 500, Rgb([40, 40, 40]));
+        for y in 60..400 {
+            for x in 100..290 {
+                img.put_pixel(x, y, Rgb([241, 242, 248]));
+            }
+        }
+        let coffee_box = BBox::new(115, 74, 80, 20);
+        assert!(
+            grow_enclosed_light_bubble(&img, coffee_box).is_none(),
+            "off-center heading on tall menu board must NOT flood as an enclosed speech bubble"
         );
     }
 }

@@ -21,10 +21,22 @@ pub fn extract_source_colors(
     let bg_luma = luma(bg);
 
     let mut ink_samples: Vec<[u8; 3]> = Vec::new();
+    let mut bright_white_px = 0usize;
+    let mut dark_outline_px = 0usize;
+    let mut total_px = 0usize;
     for y in (b.y as u32)..(b.bottom() as u32).min(h) {
         for x in (b.x as u32)..(b.right() as u32).min(w) {
             let p = reference.get_pixel(x, y);
             let rgb = [p[0], p[1], p[2]];
+            total_px += 1;
+            let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
+            let max_c = rgb[0].max(rgb[1]).max(rgb[2]);
+            let px_luma = luma(rgb);
+            if min_c >= 218 && max_c.saturating_sub(min_c) <= 28 {
+                bright_white_px += 1;
+            } else if px_luma <= 105.0 {
+                dark_outline_px += 1;
+            }
             let dist = (rgb[0] as i32 - bg[0] as i32).abs()
                 + (rgb[1] as i32 - bg[1] as i32).abs()
                 + (rgb[2] as i32 - bg[2] as i32).abs();
@@ -32,6 +44,22 @@ pub fn extract_source_colors(
                 ink_samples.push(rgb);
             }
         }
+    }
+
+    // White-fill + dark-outline subtitle/karaoke lyrics on bright/medium video/artwork backgrounds:
+    // preserve white fill + crisp dark outline instead of flipping to black text!
+    if matches!(surface.kind, SurfaceKind::Artwork | SurfaceKind::OrnateFrame)
+        && total_px >= 100
+        && bright_white_px >= 40
+        && dark_outline_px >= 40
+        && bright_white_px * 100 >= total_px * 6
+        && bg_luma < 215.0
+    {
+        return TextStyleColors {
+            text_rgb: [250, 250, 250],
+            stroke_width: 3,
+            stroke_rgb: [28, 32, 38],
+        };
     }
 
     let mut text_rgb = if !ink_samples.is_empty() {

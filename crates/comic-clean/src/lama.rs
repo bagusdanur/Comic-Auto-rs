@@ -310,12 +310,29 @@ impl CleanEngine {
                 }
             }
 
-            let work_box = group.bbox.expand(10, 10, w, h);
+            let fill_luma = crate::surface::rgb_luma(surface.fill_rgb);
+            let is_tinted_chat_bubble = surface.is_enclosed
+                && surface.safe_for_flat_fill
+                && !surface.is_dark
+                && (165.0..=244.0).contains(&fill_luma)
+                && surface.interior_bbox.height <= 165
+                && surface.interior_bbox.width <= 460
+                && surface.interior_mask.is_some();
+            let work_box = if is_tinted_chat_bubble {
+                surface.interior_bbox.clamp(w, h)
+            } else {
+                group.bbox.expand(10, 10, w, h)
+            };
+            let clean_sub_boxes: Vec<BBox> = if is_tinted_chat_bubble {
+                vec![surface.interior_bbox.clamp(w, h)]
+            } else {
+                group.region_bboxes.clone()
+            };
             let dilation = if surface.eligible_for_lama { 4 } else { 3 };
             let (mask, mask_count) = build_glyph_mask_with_neural(
                 source,
                 work_box,
-                &group.region_bboxes,
+                &clean_sub_boxes,
                 surface,
                 dilation,
                 neural_text_mask,

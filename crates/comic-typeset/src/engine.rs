@@ -90,6 +90,9 @@ pub struct TypesetEngine {
     font_roman: FontArc,
     font_italic: Option<FontArc>,
     font_bold_italic: Option<FontArc>,
+    /// Neutral sans-serif UI font (`Barlow-Medium.ttf`) used ONLY for mixed-case phone chat UI
+    /// and TV/karaoke screen subtitles — normal ALL-CAPS comic dialogue stays strictly on `font_roman`.
+    font_ui: Option<FontArc>,
 }
 
 impl TypesetEngine {
@@ -104,11 +107,23 @@ impl TypesetEngine {
         let font_bold_italic = std::fs::read(&cfg.font_bold_italic)
             .ok()
             .and_then(|b| FontArc::try_from_vec(b).ok());
+        let ui_candidates = [
+            cfg.font_roman
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|p| p.join("pro/Barlow-Medium.ttf")),
+            Some(PathBuf::from("assets/fonts/pro/Barlow-Medium.ttf")),
+        ];
+        let font_ui = ui_candidates
+            .into_iter()
+            .flatten()
+            .find_map(|p| std::fs::read(p).ok().and_then(|b| FontArc::try_from_vec(b).ok()));
         Ok(Self {
             cfg,
             font_roman,
             font_italic,
             font_bold_italic,
+            font_ui,
         })
     }
 
@@ -180,23 +195,56 @@ impl TypesetEngine {
                 continue;
             };
 
-            let raw_text = if self.cfg.uppercase_dialogue {
+            let is_mixed_case_ui = is_mixed_case_ui_text(&group.text);
+            let fill_luma = 0.299 * surface.fill_rgb[0] as f32
+                + 0.587 * surface.fill_rgb[1] as f32
+                + 0.114 * surface.fill_rgb[2] as f32;
+            let is_tinted_chat_bubble = surface.is_enclosed
+                && !surface.is_dark
+                && (165.0..=244.0).contains(&fill_luma)
+                && surface.interior_bbox.height <= 165
+                && surface.interior_bbox.width <= 460;
+
+            let active_font: &FontArc = if is_mixed_case_ui {
+                self.font_ui.as_ref().unwrap_or(&self.font_roman)
+            } else {
+                &self.font_roman
+            };
+
+            let raw_text = if self.cfg.uppercase_dialogue && !is_mixed_case_ui {
                 group.translation.trim().to_uppercase()
             } else {
                 group.translation.trim().to_string()
             };
-            let display_text = sanitize_text_for_font(&self.font_roman, &raw_text);
+            let display_text = sanitize_text_for_font(active_font, &raw_text);
 
             // Determine available layout box (prefer enclosed bubble interior with safe inner margin)
             let layout_box = if surface.is_enclosed {
                 let ib = surface.interior_bbox;
-                let pad_x = (ib.width as f32 * 0.08).round() as i32;
-                let pad_y = (ib.height as f32 * 0.06).round() as i32;
+                let (pad_x, pad_y) = if is_tinted_chat_bubble {
+                    (
+                        (ib.width as f32 * 0.06).round().clamp(12.0, 20.0) as i32,
+                        (ib.height as f32 * 0.12).round().clamp(8.0, 16.0) as i32,
+                    )
+                } else {
+                    (
+                        (ib.width as f32 * 0.08).round() as i32,
+                        (ib.height as f32 * 0.06).round() as i32,
+                    )
+                };
                 BBox::new(
                     ib.x + pad_x,
                     ib.y + pad_y,
-                    (ib.width - pad_x * 2).max(group.bbox.width.min(ib.width)),
-                    (ib.height - pad_y * 2).max(group.bbox.height.min(ib.height)),
+                    (ib.width - pad_x * 2).max(if is_tinted_chat_bubble {
+                        (ib.width - 20).max(40)
+                    } else {
+                        group.bbox.width.min(ib.width)
+                    }),
+                    (ib.height - pad_y * 2).max(if is_tinted_chat_bubble {
+                        (ib.height - 16).max(24)
+                    } else {
+                        group.bbox.height.min(ib.height)
+                    }),
                 )
                 .clamp(w, h)
             } else {
@@ -213,17 +261,25 @@ impl TypesetEngine {
                 (group.bbox.height as f32).clamp(16.0, 72.0)
             };
             let avg_src_line_h = raw_src_line_h.clamp(14.0, 38.0);
-            let min_fs = ((avg_src_line_h * self.cfg.min_scale_ratio).round() as u32)
-                .max(self.cfg.min_font_size.min(12))
-                .min(self.cfg.max_font_size);
-            let effective_max_cap = if !surface.is_enclosed && raw_src_line_h >= 46.0 {
+            let min_fs = if is_mixed_case_ui {
+                12
+            } else {
+                ((avg_src_line_h * self.cfg.min_scale_ratio).round() as u32)
+                    .max(self.cfg.min_font_size.min(12))
+                    .min(self.cfg.max_font_size)
+            };
+            let effective_max_cap = if is_mixed_case_ui {
+                if is_tinted_chat_bubble { 20 } else { 22 }
+            } else if !surface.is_enclosed && raw_src_line_h >= 46.0 {
                 self.cfg
                     .max_font_size
                     .max(((raw_src_line_h * 1.02).round() as u32).min(66))
             } else {
                 self.cfg.max_font_size
             };
-            let scale_mult = if !surface.is_enclosed && raw_src_line_h < 46.0 {
+            let scale_mult = if is_mixed_case_ui {
+                if is_tinted_chat_bubble { 0.85 } else { 0.76 }
+            } else if !surface.is_enclosed && raw_src_line_h < 46.0 {
                 0.96
             } else if !surface.is_enclosed {
                 1.02
@@ -235,7 +291,8 @@ impl TypesetEngine {
             // When an enclosed speech bubble is spacious (e.g. Korean manhwa bubbles whose raw
             // Hangul line height is small relative to the oval), let the font scale comfortably
             // up to fill the bubble cleanly instead of sitting tiny in the middle!
-            if surface.is_enclosed {
+            // Skip this boost for compact phone chat UI bubbles so chat text stays crisp & compact.
+            if surface.is_enclosed && !(is_mixed_case_ui || is_tinted_chat_bubble) {
                 let bubble_h = surface.interior_bbox.height.max(1) as f32;
                 let bubble_w = surface.interior_bbox.width.max(1) as f32;
                 let bubble_fs_cap = ((bubble_h * 0.145).min(bubble_w * 0.11).round() as u32)
@@ -252,10 +309,16 @@ impl TypesetEngine {
                 (layout_box.center_x() as f32, layout_box.center_y() as f32)
             };
 
-            let contour_fit = if surface.is_enclosed {
+            let alignment = if is_tinted_chat_bubble && is_mixed_case_ui {
+                TextAlign::Left
+            } else {
+                TextAlign::Center
+            };
+
+            let contour_fit = if surface.is_enclosed && alignment == TextAlign::Center {
                 surface.interior_mask.as_deref().and_then(|mask| {
                     crate::layout::fit_text_in_bubble_contour(
-                        &self.font_roman,
+                        active_font,
                         &display_text,
                         surface.interior_bbox,
                         mask,
@@ -271,7 +334,7 @@ impl TypesetEngine {
 
             let fitted = contour_fit.or_else(|| {
                 fit_text_in_box(
-                    &self.font_roman,
+                    active_font,
                     &display_text,
                     layout_box.width as f32,
                     layout_box.height as f32,
@@ -342,25 +405,53 @@ impl TypesetEngine {
             };
             let clip_mask = eroded_clip_owned.as_deref();
 
-            let changed = draw_fitted_lines(
-                &mut out,
-                &self.font_roman,
-                &layout.lines,
-                layout.font_size,
-                layout.line_height,
-                layout.line_spacing,
-                layout.total_height,
-                anchor_cx,
-                anchor_cy,
-                layout.line_centers_x.as_deref(),
-                layout_box,
-                TextAlign::Center,
-                colors.text_rgb,
-                colors.stroke_width,
-                colors.stroke_rgb,
-                clip_box,
-                clip_mask,
-            );
+            let tilt_deg = if is_tinted_chat_bubble {
+                estimate_mask_top_tilt_deg(surface.interior_bbox, surface.interior_mask.as_deref())
+            } else {
+                0.0
+            };
+
+            let changed = if tilt_deg.abs() >= 1.2 {
+                draw_fitted_lines_tilted(
+                    &mut out,
+                    active_font,
+                    &layout.lines,
+                    layout.font_size,
+                    layout.line_height,
+                    layout.line_spacing,
+                    layout.total_height,
+                    anchor_cx,
+                    anchor_cy,
+                    layout_box,
+                    alignment,
+                    colors.text_rgb,
+                    colors.stroke_width,
+                    colors.stroke_rgb,
+                    clip_box,
+                    clip_mask,
+                    tilt_deg,
+                )
+            } else {
+                draw_fitted_lines(
+                    &mut out,
+                    active_font,
+                    &layout.lines,
+                    layout.font_size,
+                    layout.line_height,
+                    layout.line_spacing,
+                    layout.total_height,
+                    anchor_cx,
+                    anchor_cy,
+                    layout.line_centers_x.as_deref(),
+                    layout_box,
+                    alignment,
+                    colors.text_rgb,
+                    colors.stroke_width,
+                    colors.stroke_rgb,
+                    clip_box,
+                    clip_mask,
+                )
+            };
             total_changed += changed;
 
             results.push(TypesetGroupReport {
@@ -374,7 +465,12 @@ impl TypesetEngine {
                 stroke_width: colors.stroke_width,
                 stroke_fill: colors.stroke_rgb,
                 italic: false,
-                editor_alignment: "center".to_string(),
+                editor_alignment: match alignment {
+                    TextAlign::Left => "left",
+                    TextAlign::Right => "right",
+                    TextAlign::Center => "center",
+                }
+                .to_string(),
                 editor_line_spacing: self.cfg.line_spacing_ratio,
             });
         }
@@ -783,6 +879,243 @@ fn draw_fitted_lines(
     changed
 }
 
+/// Returns `true` when OCR source text is genuinely mixed-case UI / phone-chat / TV-subtitle prose
+/// (`>= 6` ASCII letters with `>= 45%` lowercase). Regular ALL-CAPS comic lettering and CJK dialogue
+/// return `false` so standard speech bubbles always stay strictly on `CC Wild Words`.
+fn is_mixed_case_ui_text(src: &str) -> bool {
+    let mut alpha = 0usize;
+    let mut lower = 0usize;
+    for c in src.chars() {
+        if c.is_ascii_alphabetic() {
+            alpha += 1;
+            if c.is_ascii_lowercase() {
+                lower += 1;
+            }
+        }
+    }
+    alpha >= 6 && lower * 100 >= alpha * 45
+}
+
+/// Estimate subtle perspective tilt angle (degrees, negative = rising upward to the right)
+/// from the top edge of a compact rectangular/pill chat bubble mask (`20%..80%` horizontal span).
+fn estimate_mask_top_tilt_deg(bbox: BBox, mask: Option<&[u8]>) -> f32 {
+    let Some(mask) = mask else {
+        return 0.0;
+    };
+    let mw = bbox.width.max(0) as usize;
+    let mh = bbox.height.max(0) as usize;
+    if mw < 60 || mh < 24 || mask.len() < mw * mh {
+        return 0.0;
+    }
+    let x_start = mw / 5;
+    let x_end = (mw * 4) / 5;
+    let mut pts: Vec<(f32, f32)> = Vec::new();
+    for lx in (x_start..x_end).step_by(2) {
+        for ly in 0..mh {
+            if mask[ly * mw + lx] > 0 {
+                pts.push((lx as f32, ly as f32));
+                break;
+            }
+        }
+    }
+    if pts.len() < 12 {
+        return 0.0;
+    }
+    // Trim top-edge outliers (e.g. speech bubble tail sticking up)
+    let mut ys: Vec<f32> = pts.iter().map(|p| p.1).collect();
+    ys.sort_by(|a, b| a.total_cmp(b));
+    let med_y = ys[ys.len() / 2];
+    let inliers: Vec<(f32, f32)> = pts
+        .into_iter()
+        .filter(|p| (p.1 - med_y).abs() <= 16.0)
+        .collect();
+    if inliers.len() < 10 {
+        return 0.0;
+    }
+    let n = inliers.len() as f32;
+    let mx = inliers.iter().map(|p| p.0).sum::<f32>() / n;
+    let my = inliers.iter().map(|p| p.1).sum::<f32>() / n;
+    let mut num = 0.0f32;
+    let mut den = 0.0f32;
+    for (x, y) in &inliers {
+        let dx = x - mx;
+        num += dx * (y - my);
+        den += dx * dx;
+    }
+    if den < 100.0 {
+        return 0.0;
+    }
+    let slope = num / den;
+    slope.atan().to_degrees().clamp(-8.5, 8.5)
+}
+
+/// Render fitted text lines onto an offscreen RGBA layer and rotate cleanly by `tilt_deg`
+/// (bilinear subpixel sampling) around `(anchor_cx, anchor_cy)`, strictly clipped inside `clip_mask`.
+#[allow(clippy::too_many_arguments)]
+fn draw_fitted_lines_tilted(
+    img: &mut RgbImage,
+    font: &FontArc,
+    lines: &[String],
+    font_size: u32,
+    line_height: f32,
+    line_spacing: f32,
+    total_height: f32,
+    anchor_cx: f32,
+    anchor_cy: f32,
+    layout_box: BBox,
+    alignment: TextAlign,
+    text_rgb: [u8; 3],
+    stroke_width: u32,
+    stroke_rgb: [u8; 3],
+    clip_box: BBox,
+    clip_mask: Option<&[u8]>,
+    tilt_deg: f32,
+) -> usize {
+    let pad = 24i32;
+    let bx = clip_box.x - pad;
+    let by = clip_box.y - pad;
+    let bw = (clip_box.width + pad * 2).max(1) as usize;
+    let bh = (clip_box.height + pad * 2).max(1) as usize;
+    let mut rgba = vec![[0u8; 4]; bw * bh];
+
+    let scale = PxScale::from(font_size as f32);
+    let scaled = font.as_scaled(scale);
+    let ascent = scaled.ascent();
+
+    let mut top_y = anchor_cy - total_height * 0.5;
+    let min_top = layout_box.y as f32;
+    let max_top = (layout_box.bottom() as f32 - total_height).max(min_top);
+    top_y = top_y.clamp(min_top, max_top);
+
+    let passes: Vec<(i32, i32, [u8; 3])> = {
+        let mut p = Vec::new();
+        if stroke_width > 0 {
+            let r = stroke_width as i32;
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx * dx + dy * dy <= r * r && (dx != 0 || dy != 0) {
+                        p.push((dx, dy, stroke_rgb));
+                    }
+                }
+            }
+        }
+        p.push((0, 0, text_rgb));
+        p
+    };
+
+    for (ox, oy, color) in passes {
+        for (line_idx, line) in lines.iter().enumerate() {
+            let line_w = measure_line_width(font, scale, line);
+            let start_x = match alignment {
+                TextAlign::Left => layout_box.x as f32,
+                TextAlign::Right => layout_box.right() as f32 - line_w,
+                TextAlign::Center => {
+                    let ideal = anchor_cx - line_w * 0.5;
+                    let min_x = layout_box.x as f32;
+                    let max_x = (layout_box.right() as f32 - line_w).max(min_x);
+                    ideal.clamp(min_x, max_x)
+                }
+            };
+            let baseline_y = top_y + line_idx as f32 * (line_height + line_spacing) + ascent;
+            let mut cursor_x = start_x + ox as f32;
+            let mut prev_gid = None;
+            for ch in line.chars() {
+                let gid = scaled.glyph_id(ch);
+                if let Some(p) = prev_gid {
+                    cursor_x += scaled.kern(p, gid);
+                }
+                let glyph =
+                    gid.with_scale_and_position(scale, point(cursor_x, baseline_y + oy as f32));
+                if let Some(outlined) = font.outline_glyph(glyph) {
+                    let bounds = outlined.px_bounds();
+                    outlined.draw(|gx, gy, coverage| {
+                        let cov = coverage.clamp(0.0, 1.0);
+                        if cov <= 0.02 {
+                            return;
+                        }
+                        let lx = bounds.min.x as i32 + gx as i32 - bx;
+                        let ly = bounds.min.y as i32 + gy as i32 - by;
+                        if lx < 0 || ly < 0 || (lx as usize) >= bw || (ly as usize) >= bh {
+                            return;
+                        }
+                        let idx = (ly as usize) * bw + (lx as usize);
+                        let dst = &mut rgba[idx];
+                        let da = dst[3] as f32 / 255.0;
+                        let out_a = cov + da * (1.0 - cov);
+                        if out_a > 0.001 {
+                            for c in 0..3 {
+                                let num = color[c] as f32 * cov + dst[c] as f32 * da * (1.0 - cov);
+                                dst[c] = (num / out_a).round().clamp(0.0, 255.0) as u8;
+                            }
+                            dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                        }
+                    });
+                }
+                cursor_x += scaled.h_advance(gid);
+                prev_gid = Some(gid);
+            }
+        }
+    }
+
+    let rad = tilt_deg.to_radians();
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+    let mut changed = 0usize;
+    let (img_w, img_h) = img.dimensions();
+
+    for py in clip_box.y.max(0)..clip_box.bottom().min(img_h as i32) {
+        for px in clip_box.x.max(0)..clip_box.right().min(img_w as i32) {
+            if !pixel_allowed_by_clip(px, py, clip_box, clip_mask) {
+                continue;
+            }
+            let ux = px as f32 - anchor_cx;
+            let uy = py as f32 - anchor_cy;
+            let sx = anchor_cx + ux * cos_a + uy * sin_a - bx as f32;
+            let sy = anchor_cy - ux * sin_a + uy * cos_a - by as f32;
+            let x0 = sx.floor() as i32;
+            let y0 = sy.floor() as i32;
+            if x0 < 0 || y0 < 0 || (x0 + 1) as usize >= bw || (y0 + 1) as usize >= bh {
+                continue;
+            }
+            let fx = sx - x0 as f32;
+            let fy = sy - y0 as f32;
+            let p00 = rgba[(y0 as usize) * bw + (x0 as usize)];
+            let p10 = rgba[(y0 as usize) * bw + (x0 as usize + 1)];
+            let p01 = rgba[(y0 as usize + 1) * bw + (x0 as usize)];
+            let p11 = rgba[(y0 as usize + 1) * bw + (x0 as usize + 1)];
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+            let a = (p00[3] as f32 * w00
+                + p10[3] as f32 * w10
+                + p01[3] as f32 * w01
+                + p11[3] as f32 * w11)
+                / 255.0;
+            if a <= 0.02 {
+                continue;
+            }
+            let mut fg = [0u8; 3];
+            for c in 0..3 {
+                let premul = p00[c] as f32 * (p00[3] as f32 / 255.0) * w00
+                    + p10[c] as f32 * (p10[3] as f32 / 255.0) * w10
+                    + p01[c] as f32 * (p01[3] as f32 / 255.0) * w01
+                    + p11[c] as f32 * (p11[3] as f32 / 255.0) * w11;
+                fg[c] = (premul / a).round().clamp(0.0, 255.0) as u8;
+            }
+            let cur = img.get_pixel(px as u32, py as u32);
+            let nr = blend(cur[0], fg[0], a);
+            let ng = blend(cur[1], fg[1], a);
+            let nb = blend(cur[2], fg[2], a);
+            if nr != cur[0] || ng != cur[1] || nb != cur[2] {
+                img.put_pixel(px as u32, py as u32, image::Rgb([nr, ng, nb]));
+                changed += 1;
+            }
+        }
+    }
+    changed
+}
+
 #[inline]
 fn pixel_allowed_by_clip(px: i32, py: i32, clip_box: BBox, clip_mask: Option<&[u8]>) -> bool {
     if px < clip_box.x || px >= clip_box.right() || py < clip_box.y || py >= clip_box.bottom() {
@@ -809,6 +1142,15 @@ mod tests {
     use super::*;
     use comic_core::{RemovalGroupReport, SurfaceKind};
     use image::Rgb;
+
+    #[test]
+    fn mixed_case_ui_detection_separates_chat_and_subtitles_from_comic_dialogue() {
+        assert!(is_mixed_case_ui_text("Thanks for walking me home today. Take care~"));
+        assert!(is_mixed_case_ui_text("I will stand again, no matter what pain I face"));
+        assert!(!is_mixed_case_ui_text("I WALKED YEWON TO THE STATION."));
+        assert!(!is_mixed_case_ui_text("I'M SCREWED."));
+        assert!(!is_mixed_case_ui_text("뭐라는 거야."));
+    }
 
     #[test]
     fn typesets_bubble_with_wildwords_font() {
