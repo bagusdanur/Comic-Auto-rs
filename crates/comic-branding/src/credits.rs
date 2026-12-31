@@ -354,6 +354,9 @@ pub struct BrandingReplaceReport {
     pub banner_appended_height: u32,
     pub pills_replaced: usize,
     pub visual_logos_replaced: usize,
+    /// True when the page had no raw scanlator pills/logos, so Ryukomik's logo was stamped
+    /// cleanly in an empty gutter band (or clean corner fallback).
+    pub fallback_logo_stamped: bool,
 }
 
 /// Optional callback invoked to inpaint the artwork portion of a mid-page scanlator pill.
@@ -1644,8 +1647,113 @@ pub fn append_ryukomik_outro_banner(img: &mut RgbImage, banner_path: &Path) -> u
     target_h
 }
 
-/// Apply branding cleanly: crop raw intro/outro credit cards, erase mid-page pills & visual logos
-/// cleanly without small mid-page logos, and append Ryukomik's outro banner on the final strip only.
+/// Stamp Ryukomik's logo cleanly in an empty uniform gutter band (white or black space between
+/// panels, avoiding all OCR dialogue bboxes). If a strip/page has no tall empty gutter (e.g. a
+/// full-bleed manga page), falls back to an uncluttered corner avoiding OCR text.
+fn stamp_ryukomik_in_empty_space(
+    img: &mut RgbImage,
+    ocr: &OcrResult,
+    logo_path: &Path,
+) -> bool {
+    let (w, h) = img.dimensions();
+    if w < 180 || h < 160 {
+        return false;
+    }
+    let Some(logo) = load_trimmed_outlined_logo(logo_path) else {
+        return false;
+    };
+
+    let target_w = ((w as f32 * 0.28).round() as u32).clamp(150, 240).min(w.saturating_sub(24));
+    let scale = (target_w as f32 / logo.width().max(1) as f32).min(1.0);
+    let nw = ((logo.width() as f32 * scale).round() as u32).max(1);
+    let nh = ((logo.height() as f32 * scale).round() as u32).max(1);
+    let scaled = imageops::resize(&logo, nw, nh, FilterType::Lanczos3);
+
+    // Helper: check whether rectangle [x..x+rw, y..y+rh] overlaps any OCR region (+10px margin)
+    let overlaps_ocr = |rx: i32, ry: i32, rw: i32, rh: i32| -> bool {
+        ocr.regions.iter().any(|r| {
+            let ix1 = rx.max(r.bbox.x - 10);
+            let iy1 = ry.max(r.bbox.y - 10);
+            let ix2 = (rx + rw).min(r.bbox.right() + 10);
+            let iy2 = (ry + rh).min(r.bbox.bottom() + 10);
+            ix2 > ix1 && iy2 > iy1
+        })
+    };
+
+    // 1. Scan full-width empty uniform gutters (white or dark space between panels)
+    let min_band_h = nh + 16;
+    let scan_y1 = (h / 10).min(h.saturating_sub(1));
+    let scan_y2 = ((h * 94) / 100).max(scan_y1);
+    let mut bands: Vec<(u32, u32)> = Vec::new();
+    let mut cur_start: Option<u32> = None;
+    for y in scan_y1..scan_y2 {
+        let is_empty_gutter = is_full_row_uniform(img, y) && {
+            let p = img.get_pixel(w / 2, y);
+            let white = p[0] >= 236 && p[1] >= 236 && p[2] >= 236;
+            let black = p[0] <= 28 && p[1] <= 28 && p[2] <= 28;
+            white || black
+        };
+        if is_empty_gutter {
+            if cur_start.is_none() {
+                cur_start = Some(y);
+            }
+        } else if let Some(s) = cur_start.take() {
+            if y - s >= min_band_h {
+                bands.push((s, y));
+            }
+        }
+    }
+    if let Some(s) = cur_start {
+        if scan_y2 - s >= min_band_h {
+            bands.push((s, scan_y2));
+        }
+    }
+
+    // Pick the cleanest empty gutter band that does not overlap OCR text (preferring middle/lower-mid strip)
+    let desired_cy = (h as f32) * 0.60;
+    let mut best_gutter: Option<(u32, u32, f32)> = None;
+    let ox_center = (w.saturating_sub(nw)) / 2;
+    for (by1, by2) in bands {
+        let oy = by1 + (by2 - by1).saturating_sub(nh) / 2;
+        if overlaps_ocr(ox_center as i32, oy as i32, nw as i32, nh as i32) {
+            continue;
+        }
+        let bh = (by2 - by1) as f32;
+        let cy = (by1 + by2) as f32 * 0.5;
+        let dist_pen = ((cy - desired_cy).abs() / (h.max(1) as f32)) * 80.0;
+        let score = bh.min(240.0) - dist_pen;
+        if best_gutter.is_none_or(|(_, _, bs)| score > bs) {
+            best_gutter = Some((ox_center, oy, score));
+        }
+    }
+    if let Some((ox, oy, _)) = best_gutter {
+        alpha_blend_rgba(img, &scaled, ox, oy, 0.95);
+        return true;
+    }
+
+    // 2. Fallback for full-bleed pages without empty gutters: stamp in an uncluttered corner
+    //    (bottom-left -> bottom-right -> top-right -> top-left) avoiding all OCR boxes.
+    let margin = 14u32;
+    let candidates = [
+        (margin, h.saturating_sub(nh + margin)),
+        (w.saturating_sub(nw + margin), h.saturating_sub(nh + margin)),
+        (w.saturating_sub(nw + margin), margin),
+        (margin, margin),
+    ];
+    for (ox, oy) in candidates {
+        if !overlaps_ocr(ox as i32, oy as i32, nw as i32, nh as i32) {
+            alpha_blend_rgba(img, &scaled, ox, oy, 0.92);
+            return true;
+        }
+    }
+    // Last resort: bottom-left corner
+    alpha_blend_rgba(img, &scaled, margin, h.saturating_sub(nh + margin), 0.90);
+    true
+}
+
+/// Apply branding cleanly: crop raw intro/outro credit cards, erase & replace raw scanlator
+/// pills/logos with Ryukomik's logo (or stamp Ryukomik's logo in empty space when raw has no logo),
+/// and append Ryukomik's outro banner on the final strip only.
 pub fn apply_full_page_branding(
     img: &mut RgbImage,
     ocr: &OcrResult,
@@ -1657,10 +1765,13 @@ pub fn apply_full_page_branding(
 
 /// Apply branding cleanly using an optional external inpaint callback (e.g. MI-GAN/LaMa ONNX)
 /// for mid-page scanlator pill removal.
-/// Unified K6 branding rule:
-/// - Mid-page strips (`!logo_cfg.enabled`): erase raw credits/pills/visual logos cleanly, zero logos stamped.
-/// - Final strip (`logo_cfg.enabled`): erase raw credits/pills/visual logos cleanly, and append
-///   full-width `assets/branding/banner.png` cleanly at the bottom (never stamping small corner/mid-page logos).
+/// Mandatory Ryukomik branding rule:
+/// - If raw has scanlator pills/logos: clean/inpaint them AND stamp Ryukomik's logo (`logo_cfg.logo_path`)
+///   directly over the cleaned spot.
+/// - If raw has NO scanlator pills/logos: stamp Ryukomik's logo cleanly in an empty gutter band
+///   (or uncluttered corner fallback).
+/// - On the final strip (`logo_cfg.enabled`): also append full-width `assets/branding/banner.png`
+///   cleanly at the bottom.
 pub fn apply_full_page_branding_with_inpaint(
     img: &mut RgbImage,
     ocr: &OcrResult,
@@ -1668,15 +1779,20 @@ pub fn apply_full_page_branding_with_inpaint(
     banner_path: &Path,
     inpaint_fn: Option<PillInpaintFn<'_>>,
 ) -> BrandingReplaceReport {
-    // Always pass empty logo_path so mid-page pills & visual logos are erased cleanly without
-    // stamping any small Ryukomik watermark over artwork or mid-page gutters.
     let mut report = replace_scanlator_branding_with_inpaint(
         img,
         ocr,
-        Path::new(""),
+        &logo_cfg.logo_path,
         banner_path,
         inpaint_fn,
     );
+    if report.pills_replaced == 0
+        && report.visual_logos_replaced == 0
+        && !report.outro_painted_in_place
+    {
+        report.fallback_logo_stamped =
+            stamp_ryukomik_in_empty_space(img, ocr, &logo_cfg.logo_path);
+    }
     if logo_cfg.enabled && !report.outro_painted_in_place {
         let appended = append_ryukomik_outro_banner(img, banner_path);
         report.banner_appended_height = appended;
@@ -2185,6 +2301,118 @@ mod tests {
             "expected reconstructed grey panel interior, got {:?}",
             inner
         );
+    }
+
+    #[test]
+    fn mandatory_ryukomik_logo_replaces_raw_pill_and_stamps_empty_gutter_when_no_raw_logo() {
+        let logo_path = Path::new("../../assets/branding/watermark.png");
+        if !logo_path.is_file() {
+            return;
+        }
+        let cfg = LogoStampConfig {
+            enabled: false,
+            logo_path: logo_path.to_path_buf(),
+            ..Default::default()
+        };
+
+        // Case 1: Strip WITH raw LUNATOONS.ORG pill -> must erase pill AND stamp Ryukomik logo there
+        let mut img_with_pill = RgbImage::from_pixel(720, 700, Rgb([255, 255, 255]));
+        for y in 220..660 {
+            for x in 28..692 {
+                img_with_pill.put_pixel(x, y, Rgb([60, 65, 74]));
+            }
+        }
+        for y in 196..252 {
+            for x in 4..238 {
+                img_with_pill.put_pixel(x, y, Rgb([5, 5, 5]));
+            }
+        }
+        let ocr_with_pill = OcrResult {
+            width: 720,
+            height: 700,
+            region_count: 1,
+            regions: vec![OcrRegion {
+                id: "l1".into(),
+                text: "LUNATOONS.ORG".into(),
+                confidence: 0.99,
+                bbox: BBox::new(66, 212, 164, 24),
+                polygon: vec![],
+                angle_deg: 0.0,
+                block_id: None,
+            }],
+            seconds: 0.0,
+            peak_rss_mb: 0.0,
+            backend: "test".into(),
+            text_blocks: vec![],
+        };
+        let rep1 = apply_full_page_branding(
+            &mut img_with_pill,
+            &ocr_with_pill,
+            &cfg,
+            Path::new("nonexistent-banner.png"),
+        );
+        assert_eq!(rep1.pills_replaced, 1);
+        assert!(!rep1.fallback_logo_stamped);
+        // Purple/white Ryukomik logo pixels must be stamped inside the pill footprint (x=20..240, y=188..260)
+        let purple_or_bright = (188..260u32)
+            .flat_map(|y| (20..240u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let p = img_with_pill.get_pixel(x, y);
+                // Purple aura (blue & red significantly above green)
+                p[2] > p[1].saturating_add(30) && p[0] > p[1].saturating_add(15)
+            })
+            .count();
+        assert!(
+            purple_or_bright >= 150,
+            "expected Ryukomik logo stamped over cleaned LUNATOONS pill, purple_px={purple_or_bright}"
+        );
+
+        // Case 2: Strip WITHOUT any raw logo -> must stamp Ryukomik logo cleanly in empty white gutter
+        let mut img_clean = RgbImage::from_pixel(720, 900, Rgb([255, 255, 255]));
+        // Top panel y=20..360, empty white gutter y=360..540 (180px tall!), bottom panel y=540..880
+        for y in 20..360 {
+            for x in 30..690 {
+                img_clean.put_pixel(x, y, Rgb([140, 175, 210]));
+            }
+        }
+        for y in 540..880 {
+            for x in 30..690 {
+                img_clean.put_pixel(x, y, Rgb([195, 160, 130]));
+            }
+        }
+        let ocr_empty = OcrResult {
+            width: 720,
+            height: 900,
+            region_count: 0,
+            regions: vec![],
+            seconds: 0.0,
+            peak_rss_mb: 0.0,
+            backend: "test".into(),
+            text_blocks: vec![],
+        };
+        let rep2 = apply_full_page_branding(
+            &mut img_clean,
+            &ocr_empty,
+            &cfg,
+            Path::new("nonexistent-banner.png"),
+        );
+        assert_eq!(rep2.pills_replaced, 0);
+        assert!(rep2.fallback_logo_stamped, "must stamp Ryukomik logo in empty gutter when raw has no logo");
+        // Verify logo landed strictly inside the empty white gutter y=360..540 (NOT inside panels)
+        let gutter_nonwhite = (370..530u32)
+            .flat_map(|y| (200..520u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let p = img_clean.get_pixel(x, y);
+                p[0] < 240 || p[1] < 240 || p[2] < 240
+            })
+            .count();
+        assert!(
+            gutter_nonwhite >= 1500,
+            "expected Ryukomik logo stamped inside empty white gutter, nonwhite={gutter_nonwhite}"
+        );
+        // Both panels stay 100% untouched
+        assert_eq!(*img_clean.get_pixel(360, 200), Rgb([140, 175, 210]));
+        assert_eq!(*img_clean.get_pixel(360, 700), Rgb([195, 160, 130]));
     }
 }
 
