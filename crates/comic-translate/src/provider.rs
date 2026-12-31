@@ -309,11 +309,14 @@ impl TranslationClient {
             .iter()
             .enumerate()
             .filter(|(idx, g)| {
+                let is_enclosed = enclosed_hints
+                    .and_then(|m| m.get(&g.id).copied())
+                    .unwrap_or(false);
                 !bg_skipped[*idx]
                     && !g.is_promo
                     && !g.text.trim().is_empty()
-                    && !should_skip_tiny_sfx(&g.text, g.is_sfx)
-                    && !(g.is_sfx && !enclosed_hints.and_then(|m| m.get(&g.id).copied()).unwrap_or(false))
+                    && !should_skip_tiny_sfx(&g.text, g.is_sfx && !is_enclosed)
+                    && !(g.is_sfx && !is_enclosed)
             })
             .map(|(idx, g)| (idx, g.id.clone(), g.text.clone()))
             .collect();
@@ -1257,6 +1260,8 @@ pub fn should_skip_tiny_sfx(text: &str, is_sfx: bool) -> bool {
                 | "who" | "how" | "now" | "me" | "you" | "he" | "she" | "we" | "us" | "it" | "my"
                 | "go" | "run" | "die" | "end" | "mom" | "dad" | "sis" | "bro" | "sir" | "huh"
                 | "wow" | "yay" | "ugh" | "ow" | "oof" | "all" | "not" | "too" | "bad" | "mad"
+                | "and" | "but" | "so" | "or" | "yet" | "for" | "nor" | "yep" | "nah" | "hmm"
+                | "uhm" | "out" | "off" | "one" | "two" | "did" | "can" | "was" | "are" | "had"
         );
         return !keep_dialogue;
     }
@@ -1288,6 +1293,8 @@ mod tests {
         assert!(should_skip_tiny_sfx("x", false));
         assert!(!should_skip_tiny_sfx("NO!", true));
         assert!(!should_skip_tiny_sfx("WHY?", true));
+        assert!(!should_skip_tiny_sfx("AND...", true));
+        assert!(!should_skip_tiny_sfx("BUT...", true));
         assert!(!should_skip_tiny_sfx("Huff??", false));
         assert!(!should_skip_tiny_sfx("WAIT!", false));
         // 1-syllable Korean & CJK dialogue MUST NEVER be skipped

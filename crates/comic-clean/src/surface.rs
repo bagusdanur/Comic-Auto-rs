@@ -228,6 +228,72 @@ fn grow_enclosed_light_bubble(img: &RgbImage, bbox: BBox) -> Option<(BBox, Vec<u
     if mask_bbox_coverage(tight_bbox, &tight_mask, bbox) < 0.72 {
         return None;
     }
+    // Reject white-cloud / bright-sky flood-fill leaks (e.g. a translucent white caption strip
+    // sitting over a bright white cloud surrounded by blue sky, where flood-fill balloons >10x
+    // the text area into a >200px tall cloud with almost no dark bubble outline and bright colored sky outside).
+    if (chosen_count as f64) > text_area * 10.0
+        && tight_bbox.height > bbox.height * 5
+        && tight_bbox.height > 200
+    {
+        let mw = tight_bbox.width as usize;
+        let mh = tight_bbox.height as usize;
+        let mut ext_total = 0usize;
+        let mut ext_dark_outline = 0usize;
+        let mut ext_bright_colored = 0usize;
+        for ly in (0..mh).step_by(2) {
+            for lx in (0..mw).step_by(2) {
+                if tight_mask[ly * mw + lx] == 0 {
+                    continue;
+                }
+                let on_edge = lx == 0
+                    || ly == 0
+                    || lx + 1 >= mw
+                    || ly + 1 >= mh
+                    || tight_mask[ly * mw + (lx - 1)] == 0
+                    || tight_mask[ly * mw + (lx + 1)] == 0
+                    || tight_mask[(ly - 1) * mw + lx] == 0
+                    || tight_mask[(ly + 1) * mw + lx] == 0;
+                if !on_edge {
+                    continue;
+                }
+                let gx = tight_bbox.x + lx as i32;
+                let gy = tight_bbox.y + ly as i32;
+                for (dx, dy) in [(-3, 0), (3, 0), (0, -3), (0, 3)] {
+                    let nx = gx + dx;
+                    let ny = gy + dy;
+                    if nx < 0 || ny < 0 || nx >= img_w as i32 || ny >= img_h as i32 {
+                        continue;
+                    }
+                    let nlx = nx - tight_bbox.x;
+                    let nly = ny - tight_bbox.y;
+                    let inside = nlx >= 0
+                        && nly >= 0
+                        && (nlx as usize) < mw
+                        && (nly as usize) < mh
+                        && tight_mask[(nly as usize) * mw + (nlx as usize)] > 0;
+                    if inside {
+                        continue;
+                    }
+                    let p = img.get_pixel(nx as u32, ny as u32);
+                    let min_c = p[0].min(p[1]).min(p[2]);
+                    let max_c = p[0].max(p[1]).max(p[2]);
+                    let luma = rgb_luma([p[0], p[1], p[2]]);
+                    ext_total += 1;
+                    if luma <= 115.0 {
+                        ext_dark_outline += 1;
+                    } else if luma >= 135.0 && max_c.saturating_sub(min_c) >= 42 {
+                        ext_bright_colored += 1;
+                    }
+                }
+            }
+        }
+        if ext_total >= 24
+            && ext_dark_outline * 100 < ext_total * 18
+            && ext_bright_colored * 100 >= ext_total * 22
+        {
+            return None;
+        }
+    }
     Some((tight_bbox, tight_mask))
 }
 
@@ -1064,6 +1130,25 @@ mod tests {
             regions[1].interior_bbox.y >= 73,
             "expected carved top y >= 73, got {}",
             regions[1].interior_bbox.y
+        );
+    }
+
+    #[test]
+    fn rejects_white_cloud_in_blue_sky_leak() {
+        // Reproduces My Experience ch.1 strip 008 sky panel: blue sky with a tall white cloud
+        // behind a translucent white horizontal caption strip (`...I LIKED THEM ALL.`).
+        let mut img = RgbImage::from_pixel(500, 500, Rgb([75, 176, 242])); // bright blue sky
+        // Tall white cloud from y=40..420, x=80..440
+        for y in 40..420 {
+            for x in 80..440 {
+                img.put_pixel(x, y, Rgb([238, 246, 255]));
+            }
+        }
+        let text_box = BBox::new(160, 290, 193, 20);
+        // Must reject the 380px tall cloud leak instead of treating the entire cloud as a speech bubble
+        assert!(
+            grow_enclosed_light_bubble(&img, text_box).is_none(),
+            "white cloud surrounded by bright blue sky must NOT be classified as enclosed bubble"
         );
     }
 }

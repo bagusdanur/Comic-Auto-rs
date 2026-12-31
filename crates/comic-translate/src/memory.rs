@@ -559,7 +559,8 @@ pub fn build_translation_prompt_full(
     } else {
         prompt.push_str(
             "Style notes:\n\
-             - Gunakan Bahasa Indonesia percakapan modern yang luwes, santai, dan enak dibaca (aku/kamu akrab, 'nggak', 'aja', 'kok', 'sih', 'kayaknya', 'HP', 'part-time'); hindari bahasa kaku buku teks ('ponsel', 'sedang apa', 'sepertinya', 'paruh waktu', 'sampai jumpa', 'sesemarak').\n",
+             - Gunakan Bahasa Indonesia percakapan modern yang luwes, santai, dan enak dibaca (aku/kamu akrab, 'nggak', 'aja', 'kok', 'sih', 'kayaknya', 'HP', 'part-time'); hindari bahasa kaku buku teks ('ponsel', 'sedang apa', 'sepertinya', 'paruh waktu', 'sampai jumpa', 'sesemarak').\n\
+             - Jika ada typo OCR ringan di awal/tengah kalimat (mis. `..JI LIKED THEM ALL.` maksudnya `...I LIKED THEM ALL.`, atau `T'S TOO LATE` maksudnya `IT'S TOO LATE`), perbaiki otomatis sesuai konteks dan JANGAN salin huruf sampah OCR (`JI`/`JT`) ke hasil terjemahan.\n",
         );
     }
 

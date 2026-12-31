@@ -203,19 +203,35 @@ impl TypesetEngine {
                 safe_unenclosed_layout_box(reference, group, groups, surface)
             };
 
-            // Estimate source line height for min_scale_ratio floor (cap at 38px so a tall
-            // single-box detection never forces an unplayable min font size).
-            let avg_src_line_h = if !group.region_bboxes.is_empty() {
+            // Estimate source line height for min_scale_ratio floor (cap min_fs calculation at 38px so a
+            // tall single-box detection never forces an unplayable min font size, while letting genuinely
+            // large unenclosed emphasis phrases like `I'M SCREWED.` keep their big visual hierarchy!).
+            let raw_src_line_h = if !group.region_bboxes.is_empty() {
                 let sum: i32 = group.region_bboxes.iter().map(|b| b.height).sum();
-                (sum as f32 / group.region_bboxes.len() as f32).clamp(14.0, 38.0)
+                (sum as f32 / group.region_bboxes.len() as f32).clamp(14.0, 76.0)
             } else {
-                (group.bbox.height as f32).clamp(16.0, 36.0)
+                (group.bbox.height as f32).clamp(16.0, 72.0)
             };
+            let avg_src_line_h = raw_src_line_h.clamp(14.0, 38.0);
             let min_fs = ((avg_src_line_h * self.cfg.min_scale_ratio).round() as u32)
                 .max(self.cfg.min_font_size.min(12))
                 .min(self.cfg.max_font_size);
-            let mut max_fs = ((avg_src_line_h * 1.12).round() as u32)
-                .clamp(min_fs, self.cfg.max_font_size);
+            let effective_max_cap = if !surface.is_enclosed && raw_src_line_h >= 46.0 {
+                self.cfg
+                    .max_font_size
+                    .max(((raw_src_line_h * 1.02).round() as u32).min(66))
+            } else {
+                self.cfg.max_font_size
+            };
+            let scale_mult = if !surface.is_enclosed && raw_src_line_h < 46.0 {
+                0.96
+            } else if !surface.is_enclosed {
+                1.02
+            } else {
+                1.12
+            };
+            let mut max_fs = ((raw_src_line_h * scale_mult).round() as u32)
+                .clamp(min_fs, effective_max_cap);
             // When an enclosed speech bubble is spacious (e.g. Korean manhwa bubbles whose raw
             // Hangul line height is small relative to the oval), let the font scale comfortably
             // up to fill the bubble cleanly instead of sitting tiny in the middle!

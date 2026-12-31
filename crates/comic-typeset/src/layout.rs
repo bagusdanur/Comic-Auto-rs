@@ -399,8 +399,15 @@ pub fn fit_text_in_bubble_contour(
 
     let min_fs = min_font_size.max(8);
     let max_fs = max_font_size.max(min_fs);
-    // Prefer shrinking a couple px over ugly mid-word hyphenation (`OLAH-RAGA`, `KE-NAPA`)
-    let no_hyphen_floor = min_fs.saturating_sub(4).max(12).min(min_fs);
+    // Prefer shrinking a couple px over ugly mid-word hyphenation (`OLAH-RAGA`, `KE-NAPA`),
+    // EXCEPT inside narrow vertical narration boxes where avoiding hyphenation would crush
+    // words like `KUKATAKAN.` down to an unreadable 12px!
+    let is_narrow_vertical = (span_h as f32) >= (max_span_w as f32) * 2.0 && max_span_w <= 135;
+    let no_hyphen_floor = if is_narrow_vertical {
+        min_fs.max(((max_fs as f32) * 0.72).round() as u32).min(max_fs)
+    } else {
+        min_fs.saturating_sub(4).max(12).min(min_fs)
+    };
 
     for (allow_hyphenation, floor_fs) in [(false, no_hyphen_floor), (true, min_fs)] {
         for fs in (floor_fs..=max_fs).rev() {
@@ -485,7 +492,12 @@ pub fn fit_text_in_box(
     }
     let min_fs = min_font_size.max(8);
     let max_fs = max_font_size.max(min_fs);
-    let no_hyphen_floor = min_fs.saturating_sub(4).max(12).min(min_fs);
+    let is_narrow_vertical = avail_h >= avail_w * 2.0 && avail_w <= 130.0;
+    let no_hyphen_floor = if is_narrow_vertical {
+        min_fs.max(((max_fs as f32) * 0.72).round() as u32).min(max_fs)
+    } else {
+        min_fs.saturating_sub(4).max(12).min(min_fs)
+    };
 
     for (allow_hyphenation, floor_fs) in [(false, no_hyphen_floor), (true, min_fs)] {
         for fs in (floor_fs..=max_fs).rev() {
@@ -669,5 +681,23 @@ mod tests {
         let bbox = BBox::new(0, 0, 200, 100);
         let res = fit_text_in_bubble_contour(&font, "KOTAK NARASI PERSEGI", bbox, &mask, 50.0, 12, 24, 0.05);
         assert!(res.is_none(), "flat rectangular caption box should use standard rectangular wrap");
+    }
+
+    #[test]
+    fn narrow_vertical_box_stays_legible_instead_of_shrinking_to_12px() {
+        let font_path = std::path::Path::new("../../assets/fonts/wildwords/CC Wild Words Roman.ttf");
+        if !font_path.is_file() {
+            return;
+        }
+        let font = FontArc::try_from_vec(std::fs::read(font_path).unwrap()).unwrap();
+        // Reproduces My Experience ch.1 strip 003 narrow vertical box (88x362) with `SUDAH KUKATAKAN.`
+        let layout = fit_text_in_box(&font, "SUDAH KUKATAKAN.", 88.0, 362.0, 16, 28, 0.05)
+            .expect("narrow vertical box must fit text");
+        assert!(
+            layout.font_size >= 18,
+            "narrow vertical box must NOT shrink to tiny 12px just to avoid hyphenation, got {}px ({:?})",
+            layout.font_size,
+            layout.lines
+        );
     }
 }
