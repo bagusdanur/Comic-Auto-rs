@@ -1156,9 +1156,18 @@ pub fn should_skip_background_artwork(
 
     // 4. Single-line tiny micro-labels outside speech bubbles (e.g. background signs/labels with
     //    bbox_h <= 26 & avg_line_h <= 22 & < 16 chars). Never skip multi-line 720px English
-    //    dialogue bubbles whose avg_line_h is 18..20px but bbox_h is 60..120px with full prose!
+    //    dialogue bubbles OR genuine 1-line prose narration sentences (3+ words with `.` / `..`,
+    //    like `...I LIKED THEM ALL.`)!
     let substantive_chars = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
-    if bbox_h <= 26 && avg_line_h <= 22.0 && !has_dialogue_punct && substantive_chars < 16 {
+    let word_count = trimmed.split_whitespace().count();
+    let is_prose_sentence = word_count >= 3
+        && (trimmed.ends_with('.') || trimmed.contains("..") || trimmed.contains('…'));
+    if bbox_h <= 26
+        && avg_line_h <= 22.0
+        && !has_dialogue_punct
+        && !is_prose_sentence
+        && substantive_chars < 16
+    {
         return true;
     }
 
@@ -1336,6 +1345,8 @@ mod tests {
             18.0,
             false
         ));
+        // 1-line narration sentence on translucent banner MUST NOT be skipped as micro-label
+        assert!(!should_skip_background_artwork("..JI LIKED THEM ALL.", 20, 20.0, false));
 
         // Ultra-tiny shelf/packaging micro-labels (<= 16px) MUST be skipped even when enclosed
         assert!(should_skip_background_artwork("전자담", 11, 11.0, true));

@@ -615,7 +615,18 @@ fn safe_unenclosed_layout_box(
         }
     }
 
-    for _ in 0..14 {
+    let max_step_x = if base.height <= 28 && !surface.is_dark && surface.safe_for_flat_fill {
+        38
+    } else {
+        14
+    };
+    let max_step_y = if base.height <= 28 && !surface.is_dark && surface.safe_for_flat_fill {
+        14
+    } else {
+        8
+    };
+
+    for _ in 0..max_step_x {
         if x1 <= 0 {
             break;
         }
@@ -626,7 +637,7 @@ fn safe_unenclosed_layout_box(
         }
         x1 = nx;
     }
-    for _ in 0..14 {
+    for _ in 0..max_step_x {
         if x2 >= w as i32 {
             break;
         }
@@ -637,7 +648,7 @@ fn safe_unenclosed_layout_box(
         }
         x2 = nx;
     }
-    for _ in 0..8 {
+    for _ in 0..max_step_y {
         if y1 <= 0 {
             break;
         }
@@ -648,7 +659,7 @@ fn safe_unenclosed_layout_box(
         }
         y1 = ny;
     }
-    for _ in 0..8 {
+    for _ in 0..max_step_y {
         if y2 >= h as i32 {
             break;
         }
