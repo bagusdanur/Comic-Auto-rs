@@ -599,6 +599,22 @@ fn safe_unenclosed_layout_box(
     let mut y1 = base.y;
     let mut y2 = base.bottom();
 
+    // If an L-shaped multi-line group's bounding box already overlaps a neighboring phrase
+    // horizontally (e.g. wide `SCREWED.` below `I'M` protruding under `I THINK IT'S OVER.`),
+    // trim the overlapping side cleanly so single-line emphasis text never collides with the sibling.
+    let min_kept_w = ((base.width as f32) * 0.70).round() as i32;
+    for sb in &siblings {
+        let y_ov = y2.min(sb.bottom()) - y1.max(sb.y);
+        if y_ov <= 8 {
+            continue;
+        }
+        if sb.center_x() > base.center_x() && sb.x > x1 + min_kept_w && sb.x - 8 < x2 {
+            x2 = (sb.x - 8).max(x1 + min_kept_w);
+        } else if sb.center_x() < base.center_x() && sb.right() + 8 > x1 && x2 - (sb.right() + 8) >= min_kept_w {
+            x1 = (sb.right() + 8).min(x2 - min_kept_w);
+        }
+    }
+
     for _ in 0..14 {
         if x1 <= 0 {
             break;

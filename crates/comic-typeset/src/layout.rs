@@ -408,9 +408,17 @@ pub fn fit_text_in_bubble_contour(
     } else {
         min_fs.saturating_sub(4).max(12).min(min_fs)
     };
+    let hyphen_max_fs = if is_narrow_vertical {
+        (((max_span_w as f32 - pad_x * 2.0).max(40.0) / 4.8).round() as u32).clamp(min_fs, max_fs)
+    } else {
+        max_fs
+    };
 
-    for (allow_hyphenation, floor_fs) in [(false, no_hyphen_floor), (true, min_fs)] {
-        for fs in (floor_fs..=max_fs).rev() {
+    for (allow_hyphenation, floor_fs, ceil_fs) in [
+        (false, no_hyphen_floor, max_fs),
+        (true, min_fs, hyphen_max_fs),
+    ] {
+        for fs in (floor_fs..=ceil_fs).rev() {
             let scale = PxScale::from(fs as f32);
             let scaled = font.as_scaled(scale);
             let line_h = (scaled.ascent() - scaled.descent()).max(fs as f32 * 0.92);
@@ -498,9 +506,17 @@ pub fn fit_text_in_box(
     } else {
         min_fs.saturating_sub(4).max(12).min(min_fs)
     };
+    let hyphen_max_fs = if is_narrow_vertical {
+        ((avail_w / 4.8).round() as u32).clamp(min_fs, max_fs)
+    } else {
+        max_fs
+    };
 
-    for (allow_hyphenation, floor_fs) in [(false, no_hyphen_floor), (true, min_fs)] {
-        for fs in (floor_fs..=max_fs).rev() {
+    for (allow_hyphenation, floor_fs, ceil_fs) in [
+        (false, no_hyphen_floor, max_fs),
+        (true, min_fs, hyphen_max_fs),
+    ] {
+        for fs in (floor_fs..=ceil_fs).rev() {
             let scale = PxScale::from(fs as f32);
             if !allow_hyphenation {
                 // Reject this font size if any single word exceeds avail_w

@@ -258,7 +258,7 @@ fn grow_enclosed_light_bubble(img: &RgbImage, bbox: BBox) -> Option<(BBox, Vec<u
                 }
                 let gx = tight_bbox.x + lx as i32;
                 let gy = tight_bbox.y + ly as i32;
-                for (dx, dy) in [(-3, 0), (3, 0), (0, -3), (0, 3)] {
+                for (dx, dy) in [(-14, 0), (14, 0), (0, -14), (0, 14)] {
                     let nx = gx + dx;
                     let ny = gy + dy;
                     if nx < 0 || ny < 0 || nx >= img_w as i32 || ny >= img_h as i32 {
