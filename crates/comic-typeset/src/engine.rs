@@ -729,8 +729,14 @@ fn safe_unenclosed_layout_box(
         }
     }
 
-    let max_step_x = if base.height <= 28 && !surface.is_dark && surface.safe_for_flat_fill {
-        38
+    let is_single_line_light_gutter = !surface.is_dark
+        && surface.safe_for_flat_fill
+        && group.region_bboxes.len() <= 1
+        && base.width <= 280;
+    let max_step_x = if is_single_line_light_gutter && base.height >= 28 {
+        96
+    } else if base.height <= 28 && !surface.is_dark && surface.safe_for_flat_fill {
+        48
     } else {
         14
     };

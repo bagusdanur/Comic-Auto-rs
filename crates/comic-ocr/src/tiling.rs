@@ -54,10 +54,13 @@ pub fn retry_better(
 /// Prefers higher-confidence and fuller line detections over fragmented sub-word duplicates
 /// (fixes historical orphan-word containment issue from commit `adc42d9`).
 pub fn deduplicate_regions(mut regions: Vec<OcrRegion>) -> Vec<OcrRegion> {
-    // Sort by (effective quality score, area) descending so whole lines win over partial fragments.
+    // Sort by (effective quality score using alphanumeric char count, area) descending
+    // so full-height lines win over clipped tile-seam duplicates that merely carry an extra `.`!
     regions.sort_by(|a, b| {
-        let sa = (a.confidence as f64) * (1.0 + (a.text.len().min(40) as f64) * 0.02);
-        let sb = (b.confidence as f64) * (1.0 + (b.text.len().min(40) as f64) * 0.02);
+        let alnum_a = a.text.chars().filter(|c| c.is_alphanumeric()).count().min(40);
+        let alnum_b = b.text.chars().filter(|c| c.is_alphanumeric()).count().min(40);
+        let sa = (a.confidence as f64) * (1.0 + (alnum_a as f64) * 0.02);
+        let sb = (b.confidence as f64) * (1.0 + (alnum_b as f64) * 0.02);
         sb.total_cmp(&sa)
             .then_with(|| b.bbox.area().cmp(&a.bbox.area()))
     });
@@ -65,16 +68,19 @@ pub fn deduplicate_regions(mut regions: Vec<OcrRegion>) -> Vec<OcrRegion> {
     let mut kept: Vec<OcrRegion> = Vec::with_capacity(regions.len());
     for cand in regions {
         let cand_norm = comic_core::normalize_alnum_lower(&cand.text);
-        let dup = kept.iter().any(|existing| {
+        let mut merged_into: Option<usize> = None;
+        for (idx, existing) in kept.iter().enumerate() {
             let iou = existing.bbox.iou(&cand.bbox);
             let cont = existing.bbox.containment(&cand.bbox);
             if iou >= 0.45 {
-                return true;
+                merged_into = Some(idx);
+                break;
             }
             // If `cand` is almost fully inside `existing`, drop `cand` when `existing`
             // has >= length or similar/better confidence.
             if cont >= 0.78 && cand.bbox.area() <= existing.bbox.area() {
-                return true;
+                merged_into = Some(idx);
+                break;
             }
             // Text-aware tile-seam duplicate suppression: when a tile boundary clips the
             // bottom/top of a line (e.g. `THAT WAS LOVE` y=1384..1420 vs `THAT WAS LOVE.`
@@ -87,12 +93,27 @@ pub fn deduplicate_regions(mut regions: Vec<OcrRegion>) -> Vec<OcrRegion> {
                         || exist_norm.contains(&cand_norm)
                         || cand_norm.contains(&exist_norm))
                 {
-                    return true;
+                    merged_into = Some(idx);
+                    break;
                 }
             }
-            false
-        });
-        if !dup {
+        }
+        if let Some(idx) = merged_into {
+            // If both represent the same line at a tile seam, union their bboxes so no top/bottom
+            // pixels escape cleaning when the seam box extends 3-6px past the winning box.
+            let existing = &mut kept[idx];
+            let exist_norm = comic_core::normalize_alnum_lower(&existing.text);
+            if !cand_norm.is_empty() && cand_norm == exist_norm {
+                let u = existing.bbox.union(&cand.bbox);
+                let max_h = existing.bbox.height.max(cand.bbox.height);
+                if u.height * 10 <= max_h * 14 {
+                    existing.bbox = u;
+                    if cand.text.len() > existing.text.len() {
+                        existing.text = cand.text;
+                    }
+                }
+            }
+        } else {
             kept.push(cand);
         }
     }
@@ -167,5 +188,8 @@ mod tests {
         };
         let res2 = deduplicate_regions(vec![seam_love, full_love]);
         assert_eq!(res2.len(), 1, "clipped seam duplicate must be dropped: {:?}", res2);
+        assert_eq!(res2[0].bbox.y, 1384, "full unclipped top y must be preserved");
+        assert_eq!(res2[0].bbox.bottom(), 1425, "union must cover bottom of seam box");
+        assert_eq!(res2[0].text, "THAT WAS LOVE.");
     }
 }
