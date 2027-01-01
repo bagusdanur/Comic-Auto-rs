@@ -543,6 +543,9 @@ pub fn build_translation_prompt_full(
             "zh" | "cn" => prompt.push_str(
                 "Source RAW language: Chinese (Manhua). Translate natural Mandarin dialogue into fluent Indonesian manhua style; keep cultivation/wuxia/system titles (师兄/师姐/宗主/修炼) and Pinyin character names consistent.\n",
             ),
+            "en" | "eng" => prompt.push_str(
+                "Source RAW language: English (Latin). Pertahankan ejaan nama orang/tempat apa adanya tanpa menambah tanda hubung yang tidak perlu (mis. `Jaewoo` tetap `Jaewoo`, bukan `Jae-woo`, kecuali glossary mewajibkan). Jika sebuah balon hanya berisi nama orang, angka, atau seruan/SFX yang ejaannya sama persis dalam Bahasa Indonesia, kembalikan \"__SKIP__\" atau ejaan yang persis sama agar tipografi asli tidak rusak.\n",
+            ),
             _ => {}
         }
     }

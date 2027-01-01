@@ -1,4 +1,6 @@
-use crate::mask::build_glyph_mask_with_neural;
+use crate::mask::{
+    build_glyph_mask_with_neural_and_siblings, detect_enclosed_bubble_ghost_mask,
+};
 use anyhow::{Result, anyhow};
 use comic_core::{
     BBox, DialogueGroup, RemovalGroupReport, RemovalReport, SurfaceKind, SurfaceMap, SurfaceRegion,
@@ -255,20 +257,15 @@ impl CleanEngine {
                 continue;
             }
 
-            // Preserve pixel-for-pixel when LLM kept text identical to OCR source (e.g. SFX "OFe", "7 7", "耳")
-            // or when a tiny <= 4 alnum-char SFX fragment sits directly on complex artwork.
-            let norm_src: String = group
-                .text
-                .chars()
-                .filter(|c| c.is_alphanumeric())
-                .flat_map(|c| c.to_lowercase())
-                .collect();
-            let norm_tl: String = trimmed_tl
-                .chars()
-                .filter(|c| c.is_alphanumeric())
-                .flat_map(|c| c.to_lowercase())
-                .collect();
-            if norm_src == norm_tl || (group.is_sfx && surface.kind == SurfaceKind::Artwork) {
+            // Preserve pixel-for-pixel when LLM kept text identical to OCR source (ignoring case,
+            // hyphens, spaces, punctuation, or 1-char stylized OCR misreads like "TAEWOO!" -> "Jae-woo!"),
+            // or when a tiny SFX fragment sits directly on complex artwork.
+            let norm_src = comic_core::normalize_alnum_lower(&group.text);
+            let norm_tl = comic_core::normalize_alnum_lower(trimmed_tl);
+            if norm_src == norm_tl
+                || comic_core::is_identical_latin_text(&group.text, trimmed_tl)
+                || (group.is_sfx && surface.kind == SurfaceKind::Artwork)
+            {
                 results.push(RemovalGroupReport {
                     id: group.id.clone(),
                     status: "PRESERVED".to_string(),
@@ -311,14 +308,14 @@ impl CleanEngine {
             }
 
             let fill_luma = crate::surface::rgb_luma(surface.fill_rgb);
-            let is_tinted_chat_bubble = surface.is_enclosed
-                && surface.safe_for_flat_fill
+            let is_enclosed_flat =
+                surface.is_enclosed && surface.safe_for_flat_fill && surface.interior_mask.is_some();
+            let is_tinted_chat_bubble = is_enclosed_flat
                 && !surface.is_dark
                 && (165.0..=244.0).contains(&fill_luma)
                 && surface.interior_bbox.height <= 165
-                && surface.interior_bbox.width <= 460
-                && surface.interior_mask.is_some();
-            let work_box = if is_tinted_chat_bubble {
+                && surface.interior_bbox.width <= 460;
+            let work_box = if is_enclosed_flat {
                 surface.interior_bbox.clamp(w, h)
             } else {
                 group.bbox.expand(10, 10, w, h)
@@ -328,14 +325,25 @@ impl CleanEngine {
             } else {
                 group.region_bboxes.clone()
             };
+            let sibling_bboxes: Vec<BBox> = if is_enclosed_flat {
+                groups
+                    .iter()
+                    .filter(|other| other.id != group.id && !other.is_promo)
+                    .map(|other| other.bbox)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let dilation = if surface.eligible_for_lama { 4 } else { 3 };
-            let (mask, mask_count) = build_glyph_mask_with_neural(
+            let (mask, mask_count) = build_glyph_mask_with_neural_and_siblings(
                 source,
                 work_box,
+                group.bbox,
                 &clean_sub_boxes,
                 surface,
                 dilation,
                 neural_text_mask,
+                &sibling_bboxes,
             );
 
             if mask_count == 0 {
@@ -370,11 +378,49 @@ impl CleanEngine {
             }
 
             if surface.safe_for_flat_fill {
-                let changed = if surface.kind == SurfaceKind::GradientBubble || surface.is_enclosed {
+                let mut changed = if surface.kind == SurfaceKind::GradientBubble || surface.is_enclosed {
                     apply_rowwise_gradient_fill(&mut cleaned, source, work_box, &mask, surface.fill_rgb)
                 } else {
                     apply_flat_fill_masked(&mut cleaned, work_box, &mask, surface.fill_rgb)
                 };
+                // Post-clean Ghost Remnant QC: verify zero leftover dark/light glyph fragments
+                // remain inside the eroded enclosed bubble interior; auto-clean if detected.
+                if is_enclosed_flat {
+                    let (ghost_mask, ghost_pixels) = detect_enclosed_bubble_ghost_mask(
+                        &cleaned,
+                        work_box,
+                        group.bbox,
+                        surface,
+                        &sibling_bboxes,
+                    );
+                    if ghost_pixels > 0 {
+                        warn!(
+                            group = %group.id,
+                            ghost_pixels,
+                            "Post-clean QC detected residual ghost ink inside enclosed bubble; auto-cleaning"
+                        );
+                        for ly in 0..mh {
+                            for lx in 0..mw {
+                                if ghost_mask[ly * mw + lx] > 0 {
+                                    let gx = work_box.x as u32 + lx as u32;
+                                    let gy = work_box.y as u32 + ly as u32;
+                                    if gx < w && gy < h && global_mask.get_pixel(gx, gy)[0] == 0 {
+                                        global_mask.put_pixel(gx, gy, image::Luma([255]));
+                                        allowed_mask_pixels += 1;
+                                    }
+                                }
+                            }
+                        }
+                        let ghost_source = cleaned.clone();
+                        changed += apply_rowwise_gradient_fill(
+                            &mut cleaned,
+                            &ghost_source,
+                            work_box,
+                            &ghost_mask,
+                            surface.fill_rgb,
+                        );
+                    }
+                }
                 total_changed += changed;
                 results.push(RemovalGroupReport {
                     id: group.id.clone(),
@@ -1286,5 +1332,78 @@ mod tests {
         assert!(report.changed_pixels > 100);
         // Bubble outline must remain intact
         assert_eq!(*cleaned.get_pixel(41, 120), Rgb([0, 0, 0]));
+    }
+
+    #[test]
+    fn clean_page_preserves_identical_and_ocr_misread_names_and_erases_clipped_ghosts() {
+        let mut img = RgbImage::from_pixel(260, 260, Rgb([255, 255, 255]));
+        // Draw black enclosed bubble border (30..230, 30..230)
+        for y in 30..230u32 {
+            for x in 30..230u32 {
+                let border = x <= 32 || x >= 227 || y <= 32 || y >= 227;
+                if border {
+                    img.put_pixel(x, y, Rgb([0, 0, 0]));
+                }
+            }
+        }
+        // Draw tall stylized letters extending y=52..180, while OCR box clips top at y=84..180
+        for gx in [75u32, 105, 135, 165] {
+            for y in 52..180u32 {
+                for x in gx..(gx + 14) {
+                    img.put_pixel(x, y, Rgb([12, 12, 12]));
+                }
+            }
+        }
+
+        // Case 1: Identical / 1-char OCR misread Latin name ("TAEWOO!" -> "Jae-woo!") MUST be preserved 100%
+        let name_group = DialogueGroup {
+            id: "bubble-name".into(),
+            text: "TAEWOO!".into(),
+            translation: "Jae-woo!".into(),
+            bbox: BBox::new(70, 84, 118, 98),
+            region_ids: vec!["ocr-1".into()],
+            region_bboxes: vec![BBox::new(70, 84, 118, 98)],
+            confidence: 0.95,
+            is_promo: false,
+            is_sfx: false,
+        };
+        let smap_name = analyze_surfaces(&img, &[name_group.clone()]);
+        let engine = CleanEngine::new(CleanEngineConfig::default());
+        let (cleaned_name, _, report_name) =
+            engine.clean_page(&img, &[name_group], &smap_name).unwrap();
+        assert_eq!(report_name.changed_pixels, 0);
+        assert_eq!(report_name.results[0].status, "PRESERVED");
+        assert_eq!(*cleaned_name.get_pixel(80, 120), Rgb([12, 12, 12]));
+
+        // Case 2: Genuine translation ("WATCH OUT!" -> "AWAS!") with clipped OCR top MUST clean 100% of ascenders
+        let real_group = DialogueGroup {
+            id: "bubble-shout".into(),
+            text: "WATCH OUT!".into(),
+            translation: "AWAS!".into(),
+            bbox: BBox::new(70, 84, 118, 98),
+            region_ids: vec!["ocr-1".into()],
+            region_bboxes: vec![BBox::new(70, 84, 118, 98)],
+            confidence: 0.95,
+            is_promo: false,
+            is_sfx: false,
+        };
+        let smap_real = analyze_surfaces(&img, &[real_group.clone()]);
+        let (cleaned_real, _, report_real) =
+            engine.clean_page(&img, &[real_group], &smap_real).unwrap();
+        assert_eq!(report_real.outside_mask_changed_pixels, 0);
+        assert_eq!(report_real.results[0].status, "CLEANED");
+        // Verify ZERO dark ghost pixels remain at the clipped top ascenders (y=52..83)!
+        let mut leftover_dark = 0usize;
+        for y in 40..220u32 {
+            for x in 40..220u32 {
+                let p = cleaned_real.get_pixel(x, y);
+                if p[0] < 200 || p[1] < 200 || p[2] < 200 {
+                    leftover_dark += 1;
+                }
+            }
+        }
+        assert_eq!(leftover_dark, 0, "clipped ascender tips must leave 0 ghost pixels");
+        // Bubble outline must stay 100% crisp black
+        assert_eq!(*cleaned_real.get_pixel(31, 120), Rgb([0, 0, 0]));
     }
 }

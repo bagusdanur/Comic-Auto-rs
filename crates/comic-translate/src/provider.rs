@@ -1000,22 +1000,12 @@ pub fn is_standalone_phone_contact_name(
 }
 
 /// Returns `true` when source text is already Latin/ASCII (not Korean/Japanese/Chinese) and the
-/// translated Indonesian output has identical letters/digits (e.g. English `"Kim Seo-ah"` ->
-/// `"Kim Seo-ah"`, `"OK"` -> `"OK"`, `"Potato Chips"` -> `"Potato Chips"`), so we skip erasing
-/// and redrawing identical artwork text!
+/// translated Indonesian output has identical letters/digits (ignoring case, spaces, hyphens,
+/// punctuation) or only a 1-char OCR visual-confusion / clipped-edge typo on an unchanged Latin
+/// name/shout (e.g. `"JAEWOO!"` -> `"JAE-WOO!"`, `"TAEWOO!"` -> `"Jae-woo!"`,
+/// `"JAEWO..! HAN JAEWOO..!!"` -> `"Jae-woo...! Han Jae-woo...!!"`).
 pub fn is_identical_latin_output(src: &str, tl: &str) -> bool {
-    if contains_source_cjk_script(src) {
-        return false;
-    }
-    let norm = |s: &str| -> String {
-        s.chars()
-            .filter(|c| c.is_alphanumeric())
-            .flat_map(|c| c.to_lowercase())
-            .collect()
-    };
-    let ns = norm(src);
-    let nt = norm(tl);
-    !ns.is_empty() && ns == nt
+    comic_core::is_identical_latin_text(src, tl)
 }
 
 /// Returns `true` when a group is clearly real comic dialogue/thought that MUST NOT be silently
@@ -1378,11 +1368,18 @@ mod tests {
         assert!(is_standalone_phone_contact_name("Seo-ah", 45.0, true, &empty_glossary, &mem));
         assert!(is_standalone_phone_contact_name("Kim Seo-ah", 48.0, true, &empty_glossary, &mem));
         assert!(!is_standalone_phone_contact_name("Kim Seo-ah!", 45.0, true, &empty_glossary, &mem));
-        // Identical Latin no-op guard (EN->ID same letters = untouched, CJK or changed EN->ID = render)
+        // Identical Latin no-op guard (EN->ID same letters or 1-char stylized OCR misread = untouched)
         assert!(is_identical_latin_output("Kim Seo-ah", "Kim Seo-ah"));
         assert!(is_identical_latin_output("SEO-AH", "Seo-ah"));
+        assert!(is_identical_latin_output("JAEWOO!", "JAE-WOO!"));
+        assert!(is_identical_latin_output("TAEWOO!", "Jae-woo!"));
+        assert!(is_identical_latin_output(
+            "JAEWO..! HAN JAEWOO..!!",
+            "Jae-woo...! Han Jae-woo...!!"
+        ));
         assert!(is_identical_latin_output("OK!", "Ok."));
         assert!(!is_identical_latin_output("WHY?", "Kenapa?"));
+        assert!(!is_identical_latin_output("HUH?", "Hah?"));
         assert!(!is_identical_latin_output("서아", "Seo-ah"));
     }
 

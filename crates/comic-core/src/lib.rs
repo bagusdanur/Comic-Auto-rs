@@ -2,10 +2,12 @@ pub mod config;
 pub mod db;
 pub mod raw_join;
 pub mod resource;
+pub mod text;
 pub mod types;
 
 pub use config::AppConfig;
 pub use db::Database;
+pub use text::{contains_cjk_script, is_identical_latin_text, normalize_alnum_lower};
 pub use types::*;
 
 /// Process-wide singleton ONNX Runtime Environment (`ort` permits only one per process).
