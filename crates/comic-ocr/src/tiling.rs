@@ -64,6 +64,7 @@ pub fn deduplicate_regions(mut regions: Vec<OcrRegion>) -> Vec<OcrRegion> {
 
     let mut kept: Vec<OcrRegion> = Vec::with_capacity(regions.len());
     for cand in regions {
+        let cand_norm = comic_core::normalize_alnum_lower(&cand.text);
         let dup = kept.iter().any(|existing| {
             let iou = existing.bbox.iou(&cand.bbox);
             let cont = existing.bbox.containment(&cand.bbox);
@@ -74,6 +75,20 @@ pub fn deduplicate_regions(mut regions: Vec<OcrRegion>) -> Vec<OcrRegion> {
             // has >= length or similar/better confidence.
             if cont >= 0.78 && cand.bbox.area() <= existing.bbox.area() {
                 return true;
+            }
+            // Text-aware tile-seam duplicate suppression: when a tile boundary clips the
+            // bottom/top of a line (e.g. `THAT WAS LOVE` y=1384..1420 vs `THAT WAS LOVE.`
+            // y=1402..1425 with iou=0.43, cont=0.76), identical/substring text with clear
+            // spatial overlap is always a duplicate seam detection.
+            if cand_norm.len() >= 4 && (iou >= 0.25 || cont >= 0.55) {
+                let exist_norm = comic_core::normalize_alnum_lower(&existing.text);
+                if !exist_norm.is_empty()
+                    && (exist_norm == cand_norm
+                        || exist_norm.contains(&cand_norm)
+                        || cand_norm.contains(&exist_norm))
+                {
+                    return true;
+                }
             }
             false
         });
@@ -130,5 +145,27 @@ mod tests {
         let res = deduplicate_regions(vec![sub, full]);
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].text, "MOVING NEXT WEEK");
+
+        // Case 8 (My Experience Ch.3 p008): clipped seam duplicate `THAT WAS LOVE.` (iou=0.43, cont=0.76)
+        let full_love = OcrRegion {
+            id: "r10".into(),
+            text: "THAT WAS LOVE".into(),
+            confidence: 0.99,
+            bbox: BBox::new(261, 1384, 277, 36),
+            polygon: vec![],
+            angle_deg: 0.0,
+            block_id: None,
+        };
+        let seam_love = OcrRegion {
+            id: "r11".into(),
+            text: "THAT WAS LOVE.".into(),
+            confidence: 0.98,
+            bbox: BBox::new(258, 1402, 284, 23),
+            polygon: vec![],
+            angle_deg: 0.0,
+            block_id: None,
+        };
+        let res2 = deduplicate_regions(vec![seam_love, full_love]);
+        assert_eq!(res2.len(), 1, "clipped seam duplicate must be dropped: {:?}", res2);
     }
 }

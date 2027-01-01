@@ -315,7 +315,25 @@ impl TypesetEngine {
                 TextAlign::Center
             };
 
-            let contour_fit = if surface.is_enclosed && alignment == TextAlign::Center {
+            let is_vertical_shout_col = group.bbox.height >= 160
+                && (group.bbox.height as f32) >= (group.bbox.width.max(1) as f32 * 2.4)
+                && !is_mixed_case_ui;
+
+            let vertical_fit = if is_vertical_shout_col {
+                crate::layout::fit_vertical_stacked_exclamation(
+                    active_font,
+                    &display_text,
+                    layout_box.width as f32,
+                    layout_box.height as f32,
+                )
+            } else {
+                None
+            };
+
+            let contour_fit = if vertical_fit.is_none()
+                && surface.is_enclosed
+                && alignment == TextAlign::Center
+            {
                 surface.interior_mask.as_deref().and_then(|mask| {
                     crate::layout::fit_text_in_bubble_contour(
                         active_font,
@@ -332,7 +350,7 @@ impl TypesetEngine {
                 None
             };
 
-            let fitted = contour_fit.or_else(|| {
+            let fitted = vertical_fit.or(contour_fit).or_else(|| {
                 fit_text_in_box(
                     active_font,
                     &display_text,

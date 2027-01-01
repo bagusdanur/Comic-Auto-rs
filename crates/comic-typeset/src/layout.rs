@@ -88,6 +88,74 @@ pub struct FittedTextLayout {
     pub line_centers_x: Option<Vec<f32>>,
 }
 
+/// Format a short exclamation/shout inside a tall vertical column box (`h >= w * 2.4 && h >= 160`)
+/// by stacking upright characters vertically (e.g. `"TIDAAAK..."` -> `T / I / D / A / A / A / K / ...`),
+/// matching raw vertical webtoon exclamation typography instead of cramping tiny horizontal text.
+pub fn fit_vertical_stacked_exclamation(
+    font: &FontArc,
+    text: &str,
+    box_w: f32,
+    box_h: f32,
+) -> Option<FittedTextLayout> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.split_whitespace().count() > 2 || trimmed.chars().count() > 18 {
+        return None;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if matches!(c, '.' | '!' | '?') {
+            let mut run = String::new();
+            while i < chars.len() && matches!(chars[i], '.' | '!' | '?') {
+                run.push(chars[i]);
+                i += 1;
+            }
+            lines.push(run);
+        } else {
+            lines.push(c.to_string());
+            i += 1;
+        }
+    }
+    if lines.len() < 3 {
+        return None;
+    }
+    let max_w = (box_w * 0.86).max(20.0);
+    let max_h = (box_h * 0.90).max(60.0);
+    for fs in (16..=52).rev() {
+        let scale = PxScale::from(fs as f32);
+        let scaled = font.as_scaled(scale);
+        let lh = (scaled.ascent() - scaled.descent()).max(fs as f32 * 0.95);
+        let ls = (lh * 0.18).max(3.0);
+        let total_h = lh * lines.len() as f32 + ls * (lines.len().saturating_sub(1)) as f32;
+        if total_h > max_h {
+            continue;
+        }
+        let mut widest = 0.0f32;
+        for line in &lines {
+            let w = measure_line_width(font, scale, line);
+            widest = widest.max(w);
+        }
+        if widest <= max_w {
+            return Some(FittedTextLayout {
+                font_size: fs,
+                lines,
+                line_height: lh,
+                line_spacing: ls,
+                total_height: total_h,
+                max_line_width: widest,
+                line_centers_x: None,
+            });
+        }
+    }
+    None
+}
+
 /// Measure pixel width of a single line with kerning using `ab_glyph`.
 pub fn measure_line_width(font: &FontArc, scale: PxScale, line: &str) -> f32 {
     let scaled = font.as_scaled(scale);

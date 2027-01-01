@@ -459,9 +459,11 @@ fn split_horizontally_fused_regions(
             continue;
         }
 
-        // Rule B: Wide line (`w >= 260, h <= 48`) that overhangs >= 115px past a stacked vertical
-        // neighbor column (both an `above` AND a `below` neighbor confined to one horizontal side),
-        // such as `"T'S TOO LATESHOULD I EAT"` colliding with `"WHAT"` above & `"FOR DINNER"` below.
+        // Rule B: Wide line (`w >= 260, h <= 48`) that overhangs >= 115px past an ASYMMETRICALLY
+        // flush-side stacked neighbor column (both an `above` AND a `below` neighbor confined to
+        // one horizontal side, NOT a centered 3-line paragraph whose middle line is wider on both
+        // sides like `WHEN SHE / ASKED WITH A WORRIED / EXPRESSION,`), such as
+        // `"T'S TOO LATESHOULD I EAT"` colliding with `"WHAT"` above & `"FOR DINNER"` below.
         if r.bbox.width >= 260 && r.bbox.height <= 48 && cleaned.len() >= 14 {
             let mut above_right: Vec<BBox> = Vec::new();
             let mut below_right: Vec<BBox> = Vec::new();
@@ -488,14 +490,17 @@ fn split_horizontally_fused_regions(
                 if x_ov <= 20 {
                     continue;
                 }
-                if nb.bbox.x >= r.bbox.x + 115 {
+                // Flush-right column (left overhang ONLY): `nb` starts >= 115px right of `r.x` AND
+                // stays near `r.right()` (not symmetrically inset on the right like a centered line!)
+                if nb.bbox.x >= r.bbox.x + 115 && (r.bbox.right() - nb.bbox.right()) <= 60 {
                     if is_above {
                         above_right.push(nb.bbox);
                     }
                     if is_below {
                         below_right.push(nb.bbox);
                     }
-                } else if nb.bbox.right() <= r.bbox.right() - 115 {
+                } else if nb.bbox.right() <= r.bbox.right() - 115 && (nb.bbox.x - r.bbox.x) <= 60 {
+                    // Flush-left column (right overhang ONLY)
                     if is_above {
                         above_left.push(nb.bbox);
                     }
@@ -512,6 +517,15 @@ fn split_horizontally_fused_regions(
                     .map(|b| b.x)
                     .min()
                     .unwrap_or(r.bbox.x + 120);
+                let col_right = above_right
+                    .iter()
+                    .chain(below_right.iter())
+                    .map(|b| b.right())
+                    .max()
+                    .unwrap_or(r.bbox.right());
+                let col_cx = (col_left + col_right) as f64 * 0.5;
+                // Must be genuinely off-center relative to `r` (rejects centered paragraphs!)
+                let off_center = (col_cx - r.bbox.center_x()).abs() >= 65.0;
                 // Ensure no text sits directly above or below the left overhang
                 let left_has_stack = regions.iter().enumerate().any(|(j, nb)| {
                     if j == idx {
@@ -521,18 +535,26 @@ fn split_horizontally_fused_regions(
                         || (nb.bbox.y - r.bbox.bottom()).abs() <= r.bbox.height * 2;
                     y_near && nb.bbox.x < col_left - 24 && nb.bbox.right() > r.bbox.x
                 });
-                if !left_has_stack {
+                if off_center && !left_has_stack {
                     Some((col_left - 62, col_left + 8, col_left - 28))
                 } else {
                     None
                 }
             } else if !above_left.is_empty() && !below_left.is_empty() {
+                let col_left = above_left
+                    .iter()
+                    .chain(below_left.iter())
+                    .map(|b| b.x)
+                    .min()
+                    .unwrap_or(r.bbox.x);
                 let col_right = above_left
                     .iter()
                     .chain(below_left.iter())
                     .map(|b| b.right())
                     .max()
                     .unwrap_or(r.bbox.right() - 120);
+                let col_cx = (col_left + col_right) as f64 * 0.5;
+                let off_center = (col_cx - r.bbox.center_x()).abs() >= 65.0;
                 let right_has_stack = regions.iter().enumerate().any(|(j, nb)| {
                     if j == idx {
                         return false;
@@ -541,7 +563,7 @@ fn split_horizontally_fused_regions(
                         || (nb.bbox.y - r.bbox.bottom()).abs() <= r.bbox.height * 2;
                     y_near && nb.bbox.right() > col_right + 24 && nb.bbox.x < r.bbox.right()
                 });
-                if !right_has_stack {
+                if off_center && !right_has_stack {
                     Some((col_right - 8, col_right + 62, col_right + 28))
                 } else {
                     None
@@ -858,10 +880,19 @@ fn should_merge_lines(a: &BBox, b: &BBox) -> bool {
     let y_gap = (-y_overlap).max(0.0);
 
     // Case 1: Vertically stacked lines in the same bubble (require real overlap, not 4px corner graze,
-    // and bound y_gap by `min_h * 1.15` so a tall emphasis phrase never grabs an unrelated small thought).
+    // and bound y_gap by `min_h * 1.15` normally, or `min_h * 1.45` for tightly centered same-scale
+    // narration box paragraphs like `FOR NO REASON, / I STARTED WORRYING ABOUT HOW I SMELLED.`).
     let aligned_horizontally = x_overlap > 0.0
         && (x_overlap / min_w >= 0.30 || (a.center_x() - b.center_x()).abs() <= min_w * 0.65);
-    if aligned_horizontally && y_gap <= min_h * 1.15 {
+    let tightly_centered_same_scale = max_h / min_h <= 1.22
+        && x_overlap / min_w >= 0.65
+        && (a.center_x() - b.center_x()).abs() <= min_w * 0.25;
+    let max_y_gap = if tightly_centered_same_scale {
+        min_h * 1.45
+    } else {
+        min_h * 1.15
+    };
+    if aligned_horizontally && y_gap <= max_y_gap {
         return true;
     }
 
@@ -889,12 +920,15 @@ fn should_merge_lines_with_image(a: &BBox, b: &BBox, img: Option<&RgbImage>) -> 
     let bg_a = sample_box_bg_stats(im, *a);
     let bg_b = sample_box_bg_stats(im, *b);
 
-    // Reject merging a pure white speech-bubble interior with a dark/colored exterior surface
-    // (e.g. dojo signboard next to speech bubble in B5, or blue phone sender label next to white chat bubble in A4).
+    // Reject merging a pure white speech-bubble interior with a dark/saturated exterior surface
+    // (e.g. dojo signboard next to speech bubble, or blue phone sender label next to white chat bubble),
+    // while allowing smooth pale pastel gradient narration boxes (`luma > 205`, `|luma_diff| < 25`,
+    // e.g. light-blue translucent box fading from `[203,229,245]` to `[226,238,247]`).
+    let luma_diff = (bg_a.0 - bg_b.0).abs();
     let a_white = bg_a.0 >= 232.0 && bg_a.1 <= 18.0;
     let b_white = bg_b.0 >= 232.0 && bg_b.1 <= 18.0;
-    let a_colored_or_dark = bg_a.0 <= 205.0 || bg_a.1 >= 34.0;
-    let b_colored_or_dark = bg_b.0 <= 205.0 || bg_b.1 >= 34.0;
+    let a_colored_or_dark = bg_a.0 <= 205.0 || (bg_a.1 >= 44.0 && luma_diff >= 25.0);
+    let b_colored_or_dark = bg_b.0 <= 205.0 || (bg_b.1 >= 44.0 && luma_diff >= 25.0);
     if (a_white && b_colored_or_dark) || (b_white && a_colored_or_dark) {
         return false;
     }
@@ -933,6 +967,19 @@ fn should_merge_lines_with_image(a: &BBox, b: &BBox, img: Option<&RgbImage>) -> 
     let gap_y2 = bot.y.clamp(0, h as i32) as u32;
     if gap_y2 >= gap_y1 + 4 {
         let both_dark_bubble = bg_a.0 <= 90.0 && bg_b.0 <= 90.0;
+        // Inset by 3-4px when gap is >= 10px so thick black drop-shadows/outlines hugging
+        // white-outlined letters on artwork (e.g. `AND OUR / TANGLED TONGUES...`) are never
+        // mistaken for a solid horizontal panel border!
+        let gap_h = gap_y2 - gap_y1;
+        let fringe = if gap_h >= 14 {
+            4
+        } else if gap_h >= 10 {
+            3
+        } else {
+            0
+        };
+        let scan_y1 = gap_y1 + fringe;
+        let scan_y2 = gap_y2 - fringe;
 
         let ov_x1 = top.x.max(bot.x).clamp(0, w as i32 - 1) as u32;
         let ov_x2 = top.right().min(bot.right()).clamp(0, w as i32) as u32;
@@ -942,12 +989,12 @@ fn should_merge_lines_with_image(a: &BBox, b: &BBox, img: Option<&RgbImage>) -> 
             let cx = ((top.center_x() + bot.center_x()) * 0.5).round() as i32;
             ((cx - 12).clamp(0, w as i32 - 1) as u32, (cx + 12).clamp(0, w as i32) as u32)
         };
-        if sx2 > sx1 + 6 {
+        if sx2 > sx1 + 6 && scan_y2 > scan_y1 {
             let span = (sx2 - sx1) as usize;
             if both_dark_bubble {
                 // Inside a dark speech bubble, the interior gap between lines IS dark —
                 // only split if there is a bright white gutter/outline barrier separating two dark bubbles.
-                for y in gap_y1..gap_y2 {
+                for y in scan_y1..scan_y2 {
                     let mut bright = 0usize;
                     for x in sx1..sx2 {
                         let p = im.get_pixel(x, y);
@@ -961,7 +1008,7 @@ fn should_merge_lines_with_image(a: &BBox, b: &BBox, img: Option<&RgbImage>) -> 
                     }
                 }
             } else {
-                for y in gap_y1..gap_y2 {
+                for y in scan_y1..scan_y2 {
                     let mut dark = 0usize;
                     for x in sx1..sx2 {
                         let p = im.get_pixel(x, y);
@@ -1093,6 +1140,16 @@ fn should_merge_same_ctd_block(a: &BBox, b: &BBox, img: Option<&RgbImage>) -> bo
     let gap_y1 = top.bottom().clamp(0, h as i32) as u32;
     let gap_y2 = bot.y.clamp(0, h as i32) as u32;
     if gap_y2 >= gap_y1 + 4 {
+        let gap_h = gap_y2 - gap_y1;
+        let fringe = if gap_h >= 14 {
+            4
+        } else if gap_h >= 10 {
+            3
+        } else {
+            0
+        };
+        let scan_y1 = gap_y1 + fringe;
+        let scan_y2 = gap_y2 - fringe;
         let ov_x1 = top.x.max(bot.x).clamp(0, w as i32 - 1) as u32;
         let ov_x2 = top.right().min(bot.right()).clamp(0, w as i32) as u32;
         let (sx1, sx2) = if ov_x2 >= ov_x1 + 14 {
@@ -1104,10 +1161,10 @@ fn should_merge_same_ctd_block(a: &BBox, b: &BBox, img: Option<&RgbImage>) -> bo
                 (cx + 12).clamp(0, w as i32) as u32,
             )
         };
-        if sx2 > sx1 + 6 {
+        if sx2 > sx1 + 6 && scan_y2 > scan_y1 {
             let span = (sx2 - sx1) as usize;
             if both_dark_bubble {
-                for y in gap_y1..gap_y2 {
+                for y in scan_y1..scan_y2 {
                     let mut bright = 0usize;
                     for x in sx1..sx2 {
                         let p = im.get_pixel(x, y);
@@ -1121,7 +1178,7 @@ fn should_merge_same_ctd_block(a: &BBox, b: &BBox, img: Option<&RgbImage>) -> bo
                     }
                 }
             } else {
-                for y in gap_y1..gap_y2 {
+                for y in scan_y1..scan_y2 {
                     let mut dark = 0usize;
                     for x in sx1..sx2 {
                         let p = im.get_pixel(x, y);
@@ -1137,10 +1194,11 @@ fn should_merge_same_ctd_block(a: &BBox, b: &BBox, img: Option<&RgbImage>) -> bo
             }
         }
         if gap_y2 >= gap_y1 + 10 {
+            let luma_diff = (bg_a.0 - bg_b.0).abs();
             let a_white = bg_a.0 >= 232.0 && bg_a.1 <= 18.0;
             let b_white = bg_b.0 >= 232.0 && bg_b.1 <= 18.0;
-            let a_colored_or_dark = bg_a.0 <= 208.0 || bg_a.1 >= 38.0;
-            let b_colored_or_dark = bg_b.0 <= 208.0 || bg_b.1 >= 38.0;
+            let a_colored_or_dark = bg_a.0 <= 208.0 || (bg_a.1 >= 44.0 && luma_diff >= 25.0);
+            let b_colored_or_dark = bg_b.0 <= 208.0 || (bg_b.1 >= 44.0 && luma_diff >= 25.0);
             if (a_white && b_colored_or_dark) || (b_white && a_colored_or_dark) {
                 return false;
             }
@@ -1372,5 +1430,69 @@ mod tests {
         let groups = group_ocr_regions_with_image(&regions, &img, &GroupingConfig::default());
         let texts: Vec<&str> = groups.iter().map(|g| g.text.as_str()).collect();
         assert_eq!(texts, vec!["짝!", "뭐,"]);
+    }
+
+    #[test]
+    fn centered_three_line_paragraphs_and_pastel_or_outlined_boxes_never_split() {
+        // Case 6a & 7: centered 3-line paragraphs with wide middle line MUST stay 1 group!
+        let c6 = vec![
+            mk("r1", "WHEN SHE", 299, 251, 208, 42),
+            mk("r2", "ASKED WITH A WORRIED", 151, 324, 499, 41),
+            mk("r3", "EXPRESSION", 270, 395, 261, 47),
+        ];
+        let g6 = group_ocr_regions(&c6, &GroupingConfig::default());
+        assert_eq!(g6.len(), 1, "centered 3-line paragraph must NOT split ASKED: {:?}", g6);
+        assert_eq!(g6[0].text, "WHEN SHE ASKED WITH A WORRIED EXPRESSION");
+
+        let c7 = vec![
+            mk("r1", "APPARENTLY YEWON", 207, 494, 384, 39),
+            mk("r2", "STARTED A JOB-PREP STUDY GROUP", 57, 562, 685, 36),
+            mk("r3", "WITH FRIENDS", 260, 626, 275, 40),
+        ];
+        let g7 = group_ocr_regions(&c7, &GroupingConfig::default());
+        assert_eq!(g7.len(), 1, "centered 3-line paragraph must NOT split STARTED: {:?}", g7);
+        assert_eq!(g7[0].text, "APPARENTLY YEWON STARTED A JOB-PREP STUDY GROUP WITH FRIENDS");
+
+        // Case 1: tightly centered narration box with 33px paragraph break (1.27 * h)
+        let c1 = vec![
+            mk("r1", "FOR NO REASON", 479, 176, 165, 26),
+            mk("r2", "I STARTED", 514, 235, 101, 27),
+            mk("r3", "WORRYING ABOUT HOW", 447, 266, 233, 25),
+            mk("r4", "I SMELLED.", 508, 296, 108, 26),
+        ];
+        let g1 = group_ocr_regions(&c1, &GroupingConfig::default());
+        assert_eq!(g1.len(), 1, "centered narration box paragraph must merge: {:?}", g1);
+
+        // Case 2: pale pastel light-blue gradient box (bg_a luma 223.7 spread 36 vs bg_b luma 235 spread 14)
+        let mut pastel_img = RgbImage::from_pixel(500, 300, image::Rgb([235, 240, 246]));
+        for y in 40..108u32 {
+            for x in 40..420u32 {
+                pastel_img.put_pixel(x, y, image::Rgb([203, 229, 245]));
+            }
+        }
+        let c2 = vec![
+            mk("r1", "THE WAY SHE GOT", 111, 60, 206, 30),
+            mk("r2", "ABSORBED IN MOVIES", 89, 98, 253, 29),
+            mk("r3", "WAS CUTE.", 155, 133, 122, 32),
+        ];
+        let g2 = group_ocr_regions_with_image(&c2, &pastel_img, &GroupingConfig::default());
+        assert_eq!(g2.len(), 1, "pale pastel gradient box lines must merge: {:?}", g2);
+
+        // Case 5: white letters with 2px black drop-shadow fringe on red artwork MUST still merge
+        let mut art_img = RgbImage::from_pixel(720, 300, image::Rgb([180, 90, 90]));
+        for x in 145..671u32 {
+            for dy in 0..2u32 {
+                art_img.put_pixel(x, 87 + dy, image::Rgb([15, 15, 15]));
+                art_img.put_pixel(x, 147 + dy, image::Rgb([15, 15, 15]));
+            }
+        }
+        let c5 = vec![
+            mk("r1", "AND OUR", 320, 43, 172, 44),
+            mk("r2", "TANGLED TONGUES FELT SOFT", 145, 107, 526, 40),
+            mk("r3", "AND WARM.", 296, 169, 213, 42),
+        ];
+        let g5 = group_ocr_regions_with_image(&c5, &art_img, &GroupingConfig::default());
+        assert_eq!(g5.len(), 1, "outlined artwork 3-line sentence must merge cleanly: {:?}", g5);
+        assert_eq!(g5[0].text, "AND OUR TANGLED TONGUES FELT SOFT AND WARM.");
     }
 }

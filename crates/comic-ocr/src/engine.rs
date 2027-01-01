@@ -1002,6 +1002,7 @@ fn recognize_boxes_with_session(
             auto_vertical_fallback,
         )?;
 
+        let mut detected_angle_deg = 0.0f32;
         if conf < retry_confidence_below && !text.is_empty() {
             let tight_box = global_box.expand(4, 4, width, height);
             if tight_box.width >= 6 && tight_box.height >= 6 {
@@ -1032,6 +1033,37 @@ fn recognize_boxes_with_session(
             }
         }
 
+        // Deskew retry for diagonally tilted single-line text (e.g. handwritten "I'm fine, haha.."
+        // tilted ~16.5 deg inside a 263x115 axis-aligned DBNet box, which reads garbled at ~0.51).
+        let aspect = global_box.width as f32 / global_box.height.max(1) as f32;
+        if (text.trim().is_empty() || conf < 0.78)
+            && global_box.width >= 60
+            && global_box.height >= 36
+            && (1.25..=5.5).contains(&aspect)
+        {
+            if let Some((deskew_text, deskew_conf, angle_deg)) = recognize_tilted_retry(
+                img,
+                global_box,
+                rec_sess,
+                rec_dict,
+                rec_img_height,
+                rec_max_width,
+            ) {
+                let old_letters = text.chars().filter(|c| c.is_alphanumeric()).count();
+                let new_letters = deskew_text.chars().filter(|c| c.is_alphanumeric()).count();
+                if (text.trim().is_empty() && deskew_conf >= 0.72 && new_letters >= 4)
+                    || (deskew_conf >= 0.74
+                        && deskew_conf >= conf + 0.10
+                        && new_letters >= old_letters.max(4))
+                    || retry_better(new_letters, deskew_conf, old_letters, conf)
+                {
+                    text = deskew_text;
+                    conf = deskew_conf;
+                    detected_angle_deg = angle_deg;
+                }
+            }
+        }
+
         let trimmed = text.trim().to_string();
         raw_records.push((global_box, trimmed.clone(), conf));
         if trimmed.is_empty() {
@@ -1048,7 +1080,7 @@ fn recognize_boxes_with_session(
                 [global_box.right(), global_box.bottom()],
                 [global_box.x, global_box.bottom()],
             ],
-            angle_deg: 0.0,
+            angle_deg: detected_angle_deg,
             block_id: None,
         });
         next_idx += 1;
@@ -1164,6 +1196,25 @@ fn recognize_crop_smart(
     }
 
     let (raw_text, raw_conf) = recognize_crop(session, dict, crop, target_h, max_w)?;
+
+    // Vertical stacked upright Latin columns (e.g. `N / O / O / O / O / O / ...` in a tall narrow
+    // English narration box): works in ALL language modes (`En`, `Auto`, `Ko`, etc.)!
+    if cw >= 14
+        && ch >= 120
+        && (ch as f32) > (cw as f32 * 2.2)
+        && (raw_text.trim().is_empty() || raw_conf < 0.72)
+    {
+        if let Some((v_text, v_conf)) =
+            recognize_vertical_stacked_latin(session, dict, crop, target_h, max_w)
+        {
+            let v_alnum = v_text.chars().filter(|c| c.is_alphanumeric()).count();
+            let raw_alnum = raw_text.chars().filter(|c| c.is_alphanumeric()).count();
+            if v_alnum >= 3 && v_conf >= 0.70 && (raw_alnum < 3 || v_conf > raw_conf + 0.05) {
+                return Ok((v_text, v_conf));
+            }
+        }
+    }
+
     if auto_vertical_fallback
         && cw > 0
         && (ch as f32) > (cw as f32 * 1.65)
@@ -1180,6 +1231,223 @@ fn recognize_crop_smart(
         }
     }
     Ok((raw_text, raw_conf))
+}
+
+/// Slice a tall vertical column of upright stacked Latin glyphs (`N / O / O / O / ...`) into
+/// individual character bands, arrange them left-to-right on a clean horizontal strip filled
+/// with the local background color, and run ONE `recognize_crop` pass.
+fn recognize_vertical_stacked_latin(
+    session: &mut Session,
+    dict: &[String],
+    crop: &RgbImage,
+    target_h: u32,
+    max_w: u32,
+) -> Option<(String, f32)> {
+    let (cw, ch) = crop.dimensions();
+    if cw < 12 || ch < 100 {
+        return None;
+    }
+    // Estimate background median RGB from left & right border columns
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+    for y in (0..ch).step_by(2) {
+        for x in [0, 1.min(cw - 1), cw.saturating_sub(2), cw - 1] {
+            let p = crop.get_pixel(x, y);
+            rs.push(p[0]);
+            gs.push(p[1]);
+            bs.push(p[2]);
+        }
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = rs.len() / 2;
+    let bg = image::Rgb([rs[mid], gs[mid], bs[mid]]);
+    let bg_luma = 0.299 * bg[0] as f32 + 0.587 * bg[1] as f32 + 0.114 * bg[2] as f32;
+
+    // Extract contiguous vertical ink bands (`y1..y2`) separated by background rows
+    let mut bands: Vec<(u32, u32, u32, u32)> = Vec::new(); // (x1, y1, x2, y2)
+    let mut in_band = false;
+    let mut by1 = 0u32;
+    let mut bx1 = cw;
+    let mut bx2 = 0u32;
+    for y in 0..ch {
+        let mut row_min_x = cw;
+        let mut row_max_x = 0u32;
+        let mut ink_px = 0usize;
+        for x in 0..cw {
+            let p = crop.get_pixel(x, y);
+            let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+            if (luma - bg_luma).abs() >= 48.0 {
+                row_min_x = row_min_x.min(x);
+                row_max_x = row_max_x.max(x);
+                ink_px += 1;
+            }
+        }
+        if ink_px >= 2 {
+            if !in_band {
+                in_band = true;
+                by1 = y;
+                bx1 = row_min_x;
+                bx2 = row_max_x;
+            } else {
+                bx1 = bx1.min(row_min_x);
+                bx2 = bx2.max(row_max_x);
+            }
+        } else if in_band {
+            in_band = false;
+            if y.saturating_sub(by1) >= 6 && bx2 >= bx1 + 2 {
+                bands.push((bx1, by1, bx2 + 1, y));
+            }
+        }
+    }
+    if in_band && ch.saturating_sub(by1) >= 6 && bx2 >= bx1 + 2 {
+        bands.push((bx1, by1, bx2 + 1, ch));
+    }
+    if bands.len() < 3 || bands.len() > 28 {
+        return None;
+    }
+
+    let max_bh = bands.iter().map(|&(_, y1, _, y2)| y2 - y1).max().unwrap_or(20);
+    let pad_x = 8u32;
+    let pad_y = 10u32;
+    let total_w: u32 =
+        pad_x + bands.iter().map(|&(x1, _, x2, _)| (x2 - x1) + pad_x).sum::<u32>();
+    let total_h = max_bh + pad_y * 2;
+    if total_w < 32 || total_h < 16 {
+        return None;
+    }
+
+    let mut strip = RgbImage::from_pixel(total_w, total_h, bg);
+    let mut cur_x = pad_x;
+    for &(x1, y1, x2, y2) in &bands {
+        let bw = x2 - x1;
+        let bh = y2 - y1;
+        // Align letters on a common bottom baseline (keeps trailing `...` on baseline!)
+        let dst_y = pad_y + (max_bh - bh);
+        for ly in 0..bh {
+            for lx in 0..bw {
+                strip.put_pixel(cur_x + lx, dst_y + ly, *crop.get_pixel(x1 + lx, y1 + ly));
+            }
+        }
+        cur_x += bw + pad_x;
+    }
+
+    let (mut txt, conf) = recognize_crop(session, dict, &strip, target_h, max_w).ok()?;
+    let has_ascii_alpha = txt.chars().any(|c| c.is_ascii_alphabetic());
+    let has_nonzero_digit = txt.chars().any(|c| matches!(c, '1'..='9'));
+    if has_ascii_alpha && !has_nonzero_digit && txt.contains('0') {
+        txt = txt.replace('0', "O");
+    }
+    Some((txt, conf))
+}
+
+/// Bilinearly rotate `src` around its center by `angle_deg` degrees (positive = clockwise),
+/// filling out-of-bounds pixels with `bg`, and crop the central horizontal band of height `band_h`.
+fn rotate_and_crop_center_band(
+    src: &RgbImage,
+    angle_deg: f32,
+    band_h: u32,
+    bg: image::Rgb<u8>,
+) -> RgbImage {
+    let (sw, sh) = src.dimensions();
+    let rad = angle_deg.to_radians();
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+    let cx = sw as f32 * 0.5;
+    let cy = sh as f32 * 0.5;
+    let out_w = sw.max(16);
+    let out_h = band_h.clamp(16, sh.max(16));
+    let out_cy = out_h as f32 * 0.5;
+    let mut out = RgbImage::from_pixel(out_w, out_h, bg);
+
+    for oy in 0..out_h {
+        let dy = oy as f32 - out_cy;
+        for ox in 0..out_w {
+            let dx = ox as f32 - cx;
+            // Inverse mapping for clockwise rotation by `angle_deg`
+            let sx = dx * cos_a + dy * sin_a + cx;
+            let sy = -dx * sin_a + dy * cos_a + cy;
+            if sx >= 0.0 && sy >= 0.0 && sx < (sw - 1) as f32 && sy < (sh - 1) as f32 {
+                let x0 = sx.floor() as u32;
+                let y0 = sy.floor() as u32;
+                let fx = sx - x0 as f32;
+                let fy = sy - y0 as f32;
+                let p00 = src.get_pixel(x0, y0);
+                let p10 = src.get_pixel(x0 + 1, y0);
+                let p01 = src.get_pixel(x0, y0 + 1);
+                let p11 = src.get_pixel(x0 + 1, y0 + 1);
+                let mut rgb = [0u8; 3];
+                for c in 0..3 {
+                    let top = p00[c] as f32 * (1.0 - fx) + p10[c] as f32 * fx;
+                    let bot = p01[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
+                    rgb[c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+                }
+                out.put_pixel(ox, oy, image::Rgb(rgb));
+            }
+        }
+    }
+    out
+}
+
+/// Deskew retry for diagonally tilted single-line handwritten/callout text (e.g. `"I'm fine, haha.."`
+/// tilted +16.5 deg inside an axis-aligned 263x115 DBNet box). Returns `(text, conf, text_angle_deg)`
+/// where `text_angle_deg` is the estimated clockwise tilt angle of the original text.
+fn recognize_tilted_retry(
+    img: &RgbImage,
+    bbox: BBox,
+    session: &mut Session,
+    dict: &[String],
+    target_h: u32,
+    max_w: u32,
+) -> Option<(String, f32, f32)> {
+    let (w, h) = img.dimensions();
+    let pad = bbox.expand(10, 10, w, h);
+    if pad.width < 40 || pad.height < 28 {
+        return None;
+    }
+    let crop = imageops::crop_imm(
+        img,
+        pad.x as u32,
+        pad.y as u32,
+        pad.width as u32,
+        pad.height as u32,
+    )
+    .to_image();
+
+    // Estimate local background color from the crop's 4 corners
+    let (cw, ch) = crop.dimensions();
+    let corners = [
+        crop.get_pixel(0, 0),
+        crop.get_pixel(cw - 1, 0),
+        crop.get_pixel(0, ch - 1),
+        crop.get_pixel(cw - 1, ch - 1),
+    ];
+    let bg = image::Rgb([
+        (corners.iter().map(|p| p[0] as u32).sum::<u32>() / 4) as u8,
+        (corners.iter().map(|p| p[1] as u32).sum::<u32>() / 4) as u8,
+        (corners.iter().map(|p| p[2] as u32).sum::<u32>() / 4) as u8,
+    ]);
+
+    let band_h = ((bbox.height as f32 * 0.56).round() as u32).clamp(30, ch);
+    let mut best: Option<(String, f32, f32, f32)> = None; // (text, conf, orig_angle, score)
+
+    for &rot_deg in &[-20.0f32, -15.0, -10.0, 10.0, 15.0, 20.0] {
+        let deskewed = rotate_and_crop_center_band(&crop, rot_deg, band_h, bg);
+        if let Ok((txt, conf)) = recognize_crop(session, dict, &deskewed, target_h, max_w) {
+            let trimmed = txt.trim().to_string();
+            let letters = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
+            if letters >= 3 && conf >= 0.65 {
+                let score = conf * (1.0 + (letters.min(24) as f32) * 0.03);
+                if best.as_ref().is_none_or(|b| score > b.3) {
+                    best = Some((trimmed, conf, -rot_deg, score));
+                }
+            }
+        }
+    }
+
+    best.map(|(t, c, a, _)| (t, c, a))
 }
 
 /// Run CRNN / SVTR text recognition on a cropped text line image.

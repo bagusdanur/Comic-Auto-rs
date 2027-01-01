@@ -316,7 +316,6 @@ impl TranslationClient {
                     && !g.is_promo
                     && !g.text.trim().is_empty()
                     && !should_skip_tiny_sfx(&g.text, g.is_sfx && !is_enclosed)
-                    && !(g.is_sfx && !is_enclosed)
             })
             .map(|(idx, g)| (idx, g.id.clone(), g.text.clone()))
             .collect();
@@ -389,6 +388,7 @@ impl TranslationClient {
                         let cleaned = postprocess_indonesian(raw_tl, memory);
                         if !cleaned.is_empty() {
                             groups[*idx].translation = cleaned;
+                            groups[*idx].is_sfx = false;
                         }
                     }
                 }
@@ -454,6 +454,7 @@ impl TranslationClient {
                                 let cleaned = postprocess_indonesian(raw_tl, memory);
                                 if !cleaned.is_empty() && !contains_source_cjk_script(&cleaned) {
                                     groups[*idx].translation = cleaned.clone();
+                                    groups[*idx].is_sfx = false;
                                     new_pairs.push((src_text.clone(), cleaned));
                                 }
                             }
