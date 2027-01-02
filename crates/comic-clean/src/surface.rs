@@ -1037,8 +1037,9 @@ fn partition_shared_bubble_regions(groups: &[DialogueGroup], regions: &mut [Surf
 }
 
 /// Returns `true` when `bbox` straddles a panel border between a pure-white gutter and dark/colored
-/// panel artwork (one horizontal edge is bright white while the opposite horizontal edge BOTH just
-/// inside and just outside `bbox` sits on dark/colored panel artwork).
+/// panel artwork (one horizontal edge is bright white while the opposite horizontal edge AND the
+/// left/right outside flanks along that end of `bbox` sit on dark/colored panel artwork — immune
+/// to thick white halos around handwritten letters sitting inside the dark panel!).
 fn box_straddles_light_and_dark_panel(img: &RgbImage, bbox: BBox) -> bool {
     let (w, h) = img.dimensions();
     if w < 16 || h < 16 || bbox.width < 16 || bbox.height < 20 {
@@ -1064,24 +1065,58 @@ fn box_straddles_light_and_dark_panel(img: &RgbImage, bbox: BBox) -> bool {
         lumas.sort_by(|a, b| a.total_cmp(b));
         (lumas[lumas.len() / 2], dark as f32 / lumas.len() as f32)
     };
+    let sample_flanks = |y1: i32, y2: i32| -> (f32, f32) {
+        let fy1 = y1.clamp(0, h as i32 - 1) as u32;
+        let fy2 = y2.clamp(fy1 as i32 + 1, h as i32) as u32;
+        let mut xs = Vec::with_capacity(4);
+        for dx in [5i32, 7] {
+            if bbox.x >= dx {
+                xs.push((bbox.x - dx) as u32);
+            }
+            if bbox.right() + dx < w as i32 {
+                xs.push((bbox.right() + dx) as u32);
+            }
+        }
+        if xs.is_empty() {
+            return (255.0, 0.0);
+        }
+        let mut lumas = Vec::with_capacity((fy2 - fy1) as usize * xs.len());
+        let mut dark = 0usize;
+        for y in fy1..fy2 {
+            for &x in &xs {
+                let p = img.get_pixel(x, y);
+                let l = rgb_luma([p[0], p[1], p[2]]);
+                lumas.push(l);
+                if l < 185.0 {
+                    dark += 1;
+                }
+            }
+        }
+        if lumas.is_empty() {
+            return (255.0, 0.0);
+        }
+        lumas.sort_by(|a, b| a.total_cmp(b));
+        (lumas[lumas.len() / 2], dark as f32 / lumas.len() as f32)
+    };
 
-    let (top_out_l, top_out_dark) = sample_row(bbox.y - 2);
-    let (top_in_l, top_in_dark) = sample_row(bbox.y + 1);
-    let (bot_in_l, bot_in_dark) = sample_row(bbox.bottom() - 2);
-    let (bot_out_l, bot_out_dark) = sample_row(bbox.bottom() + 2);
+    let (top_out_l, top_out_dark) = sample_row(bbox.y - 3);
+    let (bot_out_l, bot_out_dark) = sample_row(bbox.bottom() + 3);
+    let flank_h = (bbox.height / 4).clamp(10, 24);
+    let (bot_flank_l, bot_flank_dark) = sample_flanks(bbox.bottom() - flank_h, bbox.bottom());
+    let (top_flank_l, top_flank_dark) = sample_flanks(bbox.y, bbox.y + flank_h);
 
     let top_white_bot_dark = top_out_l >= 230.0
         && top_out_dark <= 0.15
-        && bot_in_l < 190.0
-        && bot_in_dark >= 0.55
         && bot_out_l < 190.0
-        && bot_out_dark >= 0.55;
+        && bot_out_dark >= 0.55
+        && bot_flank_l < 190.0
+        && bot_flank_dark >= 0.55;
     let bot_white_top_dark = bot_out_l >= 230.0
         && bot_out_dark <= 0.15
-        && top_in_l < 190.0
-        && top_in_dark >= 0.55
         && top_out_l < 190.0
-        && top_out_dark >= 0.55;
+        && top_out_dark >= 0.55
+        && top_flank_l < 190.0
+        && top_flank_dark >= 0.55;
     top_white_bot_dark || bot_white_top_dark
 }
 
@@ -1463,10 +1498,17 @@ mod tests {
         );
 
         // Case 5: Text straddling pure-white top gutter and dark night panel bottom -> Artwork (NOT FlatLightBubble!)
+        // Paint thick white letter-halo inside the lower dark-panel rows (`y=155..193`) to mirror
+        // real `much about it.` white-outlined handwritten text on Ch. 5 strip 005!
         let mut straddle = RgbImage::from_pixel(300, 260, Rgb([254, 254, 254]));
         for y in 150..260u32 {
             for x in 0..300u32 {
                 straddle.put_pixel(x, y, Rgb([55, 68, 88]));
+            }
+        }
+        for y in 155..193u32 {
+            for x in 55..210u32 {
+                straddle.put_pixel(x, y, Rgb([250, 250, 250]));
             }
         }
         let g_straddle = DialogueGroup {
