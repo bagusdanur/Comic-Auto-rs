@@ -15,7 +15,7 @@ pub fn confirmed_credit(text: &str) -> bool {
     static STRONG_RE: OnceLock<Regex> = OnceLock::new();
     let strong = STRONG_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:luacomic\.(?:org|net|com)|luna\s*toons?|lunatoons|nyx\s*scans?|nyxscans|mgeko|mangageko|manhuaus|kunmanga|rin[krd][oc0]\s*c?o?[nm][hi1l]?[ce]?s?|rinkocomics|rinko\s*comics?|conhics\.com|comcs\.com|mist\s*scans?|thunder\s*scans?|en-thunderscans|ecomix\.com|discor[do]\.gg/|dsc\.gg/|patreon\.com|staff\s+worked\s+on\s+this\s+chapter|worked\s+on\s+this\s+chapter|read\s+(?:only\s+)?at|read\s+this\s+ser[il]es|read\s+the\s+chapter\s+on|reader\s+that\s+does\s+not\s+support|website\s*has\s*been\s*detected|support\s+us|your\s+support\s+means|continuing\s+to\s+publish|more\s+amazing\s+ser[il]es|quality\s+and\s+translation|translated\s+by|scanlat(?:ed|ion)\s+by|join\s+our\s+discord|www\.[a-z0-9-]+\.[a-z]{2,}|\b[a-z0-9-]*(?:scans?|comics?|omics?|m[il1e]es?|toons?|manga|manhwa)\.(?:org|com|net|gg|io|to|me|tv|co|cc|xyz|site|live|club)\b)",
+            r"(?i)(?:luacomic\.(?:org|net|com)|luna\s*toons?|lunatoons|nyx\s*scans?|nyxscans|diva\s*scans?(?:\.?org|\.?com)?|diva\s*toons?(?:\.?com|\.?org)?|ivatoon\.com|mgeko|mangageko|manhuaus|kunmanga|rin[krd][oc0]\s*c?o?[nm][hi1l]?[ce]?s?|rinkocomics|rinko\s*comics?|conhics\.com|comcs\.com|mist\s*scans?|thunder\s*scans?|en-thunderscans|ecomix\.com|discor[do]\.gg/|dsc\.gg/|patreon\.com|staff\s+worked\s+on\s+this\s+chapter|worked\s+on\s+this\s+chapter|read\s+(?:only\s+)?at|read\s+this\s+ser[il]es|read\s+the\s+chapter\s+on|reader\s+that\s+does\s+not\s+support|website\s*has\s*been\s*detected|support\s+us|your\s+support\s+means|continuing\s+to\s+publish|more\s+amazing\s+ser[il]es|quality\s+and\s+translation|translated\s+by|scanlat(?:ed|ion)\s+by|join\s+our\s+discord|through\s+scanning|following\s+[qo]r\s+code|our\s+current\s+link|www\.[a-z0-9-]+\.[a-z]{2,}|\b[a-z0-9-]*(?:scans?|comics?|omics?|m[il1e]es?|toons?|manga|manhwa)\.(?:org|com|net|gg|io|to|me|tv|co|cc|xyz|site|live|club)\b)",
         )
         .unwrap()
     });
@@ -26,7 +26,7 @@ pub fn confirmed_credit(text: &str) -> bool {
     static BRAND_RE: OnceLock<Regex> = OnceLock::new();
     let brand = BRAND_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^\s*(?:a?\s*warning!?|eva\s*scans|mist\s*scans?|nyx\s*scans?|luna\s*toons?|lunatoons?|ken\s*(?:comics?|scans?)|luster\s*scans?|asura\s*scans?|vortex\s*scans?|thunder\s*scans?|thunder|scans|luacomic|flame\s*comics?|reaper\s*scans?|rinko|rinkc|rinkd|rinro|inko|rink|cs\.com|ics\.com|reach\s+out!?)\s*[!|•·\-]*\s*$",
+            r"(?i)^\s*(?:a?\s*warning!?|eva\s*scans|mist\s*scans?|nyx\s*scans?|diva\s*scans?|diva\s*toons?|luna\s*toons?|lunatoons?|ken\s*(?:comics?|scans?)|luster\s*scans?|asura\s*scans?|vortex\s*scans?|thunder\s*scans?|thunder|scans|luacomic|flame\s*comics?|reaper\s*scans?|rinko|rinkc|rinkd|rinro|inko|rink|cs\.com|ics\.com|reach\s+out!?|find\s+us!?|scan\s+me!?)\s*[!|•·\-]*\s*$",
         )
         .unwrap()
     });
@@ -66,8 +66,8 @@ pub fn is_promo_only_page(ocr: &OcrResult) -> bool {
     has_credit && lowest <= height * 0.25
 }
 
-/// Vertical bands of full-width top intro / bottom outro raw scanlator credit cards.
-#[derive(Debug, Clone, Copy, Default)]
+/// Vertical bands of full-width top intro / bottom outro / mid-chapter raw scanlator credit cards.
+#[derive(Debug, Clone, Default)]
 pub struct CreditCardBands {
     /// If `Some(y)`, pixels `[0, y)` are a full-width raw intro credit card.
     pub intro_bottom_y: Option<u32>,
@@ -76,6 +76,10 @@ pub struct CreditCardBands {
     /// Optional white-gutter publisher credit wipe range `[y1, y2)` right above `outro_top_y`
     /// (e.g., `이코믹스` + `ecomix.com`).
     pub pre_outro_wipe: Option<(u32, u32)>,
+    /// Full-width mid-chapter QR/link promo card bands `[y1, y2)` bounded by uniform gutters
+    /// with zero comic dialogue inside (e.g. `FIND US! / SCAN ME! / DIVATOON.COM`), to be
+    /// physically spliced out of the strip.
+    pub mid_promo_banners: Vec<(u32, u32)>,
 }
 
 fn is_floating_watermark_token(text: &str) -> bool {
@@ -209,7 +213,10 @@ pub fn detect_credit_card_bands(img: &RgbImage, ocr: &OcrResult) -> CreditCardBa
                     break;
                 }
             }
-            if chain_count >= 2 && chain_bottom.saturating_sub(chain_top) >= 60 {
+            if chain_count >= 2
+                && chain_bottom.saturating_sub(chain_top) >= 60
+                && !has_intervening_comic_content(img, ocr, 0, chain_top)
+            {
                 let search_end = (chain_bottom + 360).min(h);
                 if let Some(mut gutter_y) =
                     find_uniform_gutter_down(img, chain_bottom.saturating_add(4), search_end, 10)
@@ -304,7 +311,10 @@ pub fn detect_credit_card_bands(img: &RgbImage, ocr: &OcrResult) -> CreditCardBa
                     break;
                 }
             }
-            if chain_count >= 2 && chain_bottom.saturating_sub(chain_top) >= 90 {
+            if chain_count >= 2
+                && chain_bottom.saturating_sub(chain_top) >= 90
+                && !has_intervening_comic_content(img, ocr, chain_bottom, h)
+            {
                 let search_start = chain_top.saturating_sub(420).max(intro_floor);
                 if let Some(mut gutter_y) = find_uniform_gutter_up(img, search_start, chain_top, 10)
                 {
@@ -336,7 +346,204 @@ pub fn detect_credit_card_bands(img: &RgbImage, ocr: &OcrResult) -> CreditCardBa
         }
     }
 
+    // 3. MID-CHAPTER FULL-WIDTH QR / LINK PROMO CARDS (e.g. `FIND US! / SCAN ME! / DIVATOON.COM`)
+    // Strictly between `intro_floor` and `outro_ceil`, bounded above & below by >=12 uniform
+    // gutter rows with >=2 confirmed credit anchors and ZERO comic dialogue inside the band.
+    let outro_ceil = bands
+        .pre_outro_wipe
+        .map(|(w1, _)| w1)
+        .unwrap_or_else(|| bands.outro_top_y.unwrap_or(h))
+        .min(h);
+    bands.mid_promo_banners =
+        detect_midpage_promo_banners(img, ocr, &card_regions, intro_floor, outro_ceil);
+
     bands
+}
+
+fn detect_midpage_promo_banners(
+    img: &RgbImage,
+    ocr: &OcrResult,
+    card_regions: &[&OcrRegion],
+    intro_floor: u32,
+    outro_ceil: u32,
+) -> Vec<(u32, u32)> {
+    let h = img.height();
+    if outro_ceil <= intro_floor + 400 {
+        return Vec::new();
+    }
+    let mut mid_cands: Vec<&OcrRegion> = card_regions
+        .iter()
+        .copied()
+        .filter(|r| {
+            let y = r.bbox.y.max(0) as u32;
+            let b = r.bbox.bottom().max(0) as u32;
+            y >= intro_floor && b <= outro_ceil
+        })
+        .collect();
+    if mid_cands.len() < 2 {
+        return Vec::new();
+    }
+    mid_cands.sort_by_key(|r| r.bbox.y);
+
+    // Group vertically adjacent credit anchors into clusters (<= 260px apart, no intervening dialogue/panel)
+    let mut clusters: Vec<(u32, u32, usize)> = Vec::new();
+    for r in mid_cands {
+        let ry = r.bbox.y.max(0) as u32;
+        let rb = r.bbox.bottom().max(0) as u32;
+        if let Some((c_top, c_bot, cnt)) = clusters.last_mut() {
+            let blocked = ry > *c_bot + 12 && has_intervening_comic_content(img, ocr, *c_bot + 4, ry);
+            if !blocked && ry <= c_bot.saturating_add(260) {
+                *c_top = (*c_top).min(ry);
+                *c_bot = (*c_bot).max(rb);
+                *cnt += 1;
+                continue;
+            }
+        }
+        clusters.push((ry, rb, 1));
+    }
+
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut total_removed = 0u32;
+    for (c_top, c_bot, cnt) in clusters {
+        if cnt < 2 {
+            continue;
+        }
+        let search_up = c_top.saturating_sub(260).max(intro_floor);
+        let search_dn = (c_bot + 260).min(outro_ceil);
+        let Some(mut b_top) = find_uniform_gutter_up(img, search_up, c_top, 12) else {
+            continue;
+        };
+        let Some(mut b_bot) = find_uniform_gutter_down(img, c_bot.saturating_add(4), search_dn, 12)
+        else {
+            continue;
+        };
+        // Trim past any dark uniform padding that is part of the promo card itself
+        let dark_up_floor = b_top.saturating_sub(200).max(intro_floor);
+        while b_top > dark_up_floor && is_dark_uniform_row(img, b_top.saturating_sub(1)) {
+            b_top = b_top.saturating_sub(1);
+        }
+        let dark_dn_limit = (b_bot + 200).min(outro_ceil);
+        while b_bot < dark_dn_limit && is_dark_uniform_row(img, b_bot) {
+            b_bot += 1;
+        }
+
+        let banner_h = b_bot.saturating_sub(b_top);
+        if !(120..=900).contains(&banner_h) {
+            continue;
+        }
+        if h.saturating_sub(total_removed.saturating_add(banner_h)) < 400 {
+            continue;
+        }
+        // Verify ZERO real non-promo comic dialogue inside `[b_top, b_bot)`
+        let has_real_dialogue = ocr.regions.iter().any(|r| {
+            let ry = r.bbox.y.max(0) as u32;
+            let rb = r.bbox.bottom().max(0) as u32;
+            let overlaps = rb > b_top && ry < b_bot;
+            if !overlaps || r.confidence < 0.70 || confirmed_credit(&r.text) {
+                return false;
+            }
+            r.text.chars().filter(|c| c.is_alphanumeric()).count() >= 4
+        });
+        if has_real_dialogue {
+            continue;
+        }
+
+        if let Some(last) = out.last_mut() {
+            if b_top <= last.1 {
+                let extra = b_bot.saturating_sub(last.1);
+                last.1 = last.1.max(b_bot);
+                total_removed = total_removed.saturating_add(extra);
+                continue;
+            }
+        }
+        total_removed = total_removed.saturating_add(banner_h);
+        out.push((b_top, b_bot));
+    }
+    out
+}
+
+/// Crop `[crop_start, crop_end)` vertically and physically splice out every `[b1, b2)` band in
+/// `spliced_bands` (in original image coordinates), returning the cleanly joined image.
+pub fn crop_and_splice_image(
+    img: &RgbImage,
+    crop_start: u32,
+    crop_end: u32,
+    spliced_bands: &[(u32, u32)],
+) -> RgbImage {
+    let (w, h) = img.dimensions();
+    let start = crop_start.min(h);
+    let end = crop_end.min(h).max(start);
+    let mut bands: Vec<(u32, u32)> = spliced_bands
+        .iter()
+        .filter_map(|&(b1, b2)| {
+            let c1 = b1.clamp(start, end);
+            let c2 = b2.clamp(start, end);
+            (c2 > c1).then_some((c1, c2))
+        })
+        .collect();
+    bands.sort_by_key(|&(b1, _)| b1);
+    let mut merged: Vec<(u32, u32)> = Vec::new();
+    for (b1, b2) in bands {
+        if let Some(last) = merged.last_mut() {
+            if b1 <= last.1 {
+                last.1 = last.1.max(b2);
+                continue;
+            }
+        }
+        merged.push((b1, b2));
+    }
+    let removed: u32 = merged.iter().map(|(b1, b2)| b2 - b1).sum();
+    let new_h = (end - start).saturating_sub(removed);
+    if new_h == 0 || (start == 0 && end == h && merged.is_empty()) {
+        return img.clone();
+    }
+    let mut out = RgbImage::new(w, new_h);
+    let mut dst_y = 0u32;
+    let mut cursor = start;
+    for (b1, b2) in merged {
+        if b1 > cursor {
+            let seg_h = b1 - cursor;
+            let seg = imageops::crop_imm(img, 0, cursor, w, seg_h).to_image();
+            imageops::replace(&mut out, &seg, 0, dst_y as i64);
+            dst_y += seg_h;
+        }
+        cursor = b2;
+    }
+    if end > cursor {
+        let seg_h = end - cursor;
+        let seg = imageops::crop_imm(img, 0, cursor, w, seg_h).to_image();
+        imageops::replace(&mut out, &seg, 0, dst_y as i64);
+    }
+    out
+}
+
+/// Map an original Y coordinate into the cropped-and-spliced image coordinate space.
+/// Returns `None` if `y` falls outside `[crop_start, crop_end)` or inside a spliced-out band.
+pub fn map_y_after_crop_and_splice(
+    y: i32,
+    crop_start: u32,
+    crop_end: u32,
+    spliced_bands: &[(u32, u32)],
+) -> Option<i32> {
+    if y < crop_start as i32 || y >= crop_end as i32 {
+        return None;
+    }
+    let yu = y as u32;
+    let mut removed_above = 0u32;
+    for &(b1, b2) in spliced_bands {
+        let c1 = b1.clamp(crop_start, crop_end);
+        let c2 = b2.clamp(crop_start, crop_end);
+        if c2 <= c1 {
+            continue;
+        }
+        if yu >= c1 && yu < c2 {
+            return None;
+        }
+        if c2 <= yu {
+            removed_above = removed_above.saturating_add(c2 - c1);
+        }
+    }
+    Some((yu - crop_start - removed_above) as i32)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -350,6 +557,11 @@ pub struct BrandingReplaceReport {
     pub crop_top: u32,
     /// Pixels cleanly cropped from the bottom of the image to remove a raw outro credit card.
     pub crop_bottom: u32,
+    /// Mid-chapter full-width promo/QR banner bands `[y1, y2)` (original image coords) physically
+    /// spliced out of the strip.
+    pub spliced_bands: Vec<(u32, u32)>,
+    /// Total vertical pixels removed by `spliced_bands`.
+    pub spliced_removed_height: u32,
     /// Height in pixels of the Ryukomik outro banner cleanly appended to the final strip.
     pub banner_appended_height: u32,
     pub pills_replaced: usize,
@@ -387,9 +599,10 @@ fn cached_templates_for_dir(branding_dir: &Path) -> Vec<crate::template::VisualL
 /// 1. Full-width top intro warning/promo card -> cleanly CROPPED OFF (never patched line-by-line).
 /// 2. Full-width bottom outro credit card (+ publisher credit above it) -> cleanly CROPPED OFF.
 /// 3. Mid-page scanlator badge/ribbon pills (e.g. ThunderScans purple hexagon + ribbon,
-///    NYXSCANS, RINKOCOMICS, MistScans/LuaComic/Luster/KenComics pills) -> erased cleanly via
-///    MI-GAN/LaMa without mid-page watermark clutter.
-/// 4. Textless visual logo emblems (`vortex-red-template.png` & `templates/*.png`) -> detected via
+///    NYXSCANS, RINKOCOMICS, Divascans, MistScans/LuaComic/Luster/KenComics pills) -> erased cleanly via
+///    MI-GAN/LaMa and stamped with Ryukomik.com.
+/// 4. Mid-chapter full-width QR/link promo cards -> physically SPLICED OUT cleanly.
+/// 5. Textless visual logo emblems (`vortex-red-template.png` & `templates/*.png`) -> detected via
 ///    multi-scale ZNCC visual template matching and seamlessly reconstructed via MI-GAN/LaMa ONNX.
 pub fn replace_scanlator_branding(
     img: &mut RgbImage,
@@ -425,6 +638,7 @@ pub fn replace_scanlator_branding_with_inpaint(
     let mut outro_top_y = h;
     let mut crop_start = 0u32;
     let mut crop_end = h;
+    let mut spliced_bands: Vec<(u32, u32)> = Vec::new();
     let mut replaced_boxes: Vec<BBox> = Vec::new();
     let prepared_logo = load_trimmed_outlined_logo(logo_path);
 
@@ -465,6 +679,13 @@ pub fn replace_scanlator_branding_with_inpaint(
             }
         }
 
+        spliced_bands = bands
+            .mid_promo_banners
+            .iter()
+            .copied()
+            .filter(|&(b1, b2)| b1 >= crop_start && b2 <= crop_end && b2 > b1 + 16)
+            .collect();
+
         // 3. MID-PAGE SCANLATOR BADGES / RIBBON PILLS / FLOATING WATERMARKS
         let mut mid_items: Vec<(BBox, String)> = credit_regions
             .iter()
@@ -474,7 +695,8 @@ pub fn replace_scanlator_branding_with_inpaint(
                 let in_pre_wipe = bands
                     .pre_outro_wipe
                     .is_some_and(|(w1, w2)| y >= w1 && b <= w2);
-                y >= intro_bottom_y && b <= outro_top_y && !in_pre_wipe
+                let in_mid_splice = spliced_bands.iter().any(|&(b1, b2)| b > b1 && y < b2);
+                y >= intro_bottom_y && b <= outro_top_y && !in_pre_wipe && !in_mid_splice
             })
             .map(|r| (r.bbox, r.text.trim().to_string()))
             .collect();
@@ -539,6 +761,12 @@ pub fn replace_scanlator_branding_with_inpaint(
                     outro_top_y.min(crop_end),
                 );
                 for hit in visual_hits {
+                    let in_mid_splice = spliced_bands
+                        .iter()
+                        .any(|&(b1, b2)| hit.bbox.bottom() as u32 > b1 && (hit.bbox.y.max(0) as u32) < b2);
+                    if in_mid_splice {
+                        continue;
+                    }
                     let already_handled = replaced_boxes.iter().any(|rb| {
                         let ix1 = rb.x.max(hit.bbox.x);
                         let iy1 = rb.y.max(hit.bbox.y);
@@ -566,12 +794,16 @@ pub fn replace_scanlator_branding_with_inpaint(
         }
     }
 
-    // 5. Physically crop raw intro/outro credit bands off the top/bottom of the strip
-    if (crop_start > 0 || crop_end < h) && crop_end > crop_start + 16 {
-        let new_h = crop_end - crop_start;
-        *img = imageops::crop_imm(img, 0, crop_start, w, new_h).to_image();
+    // 5. Physically crop raw intro/outro credit bands and splice out mid-chapter promo/QR cards
+    let splice_removed: u32 = spliced_bands.iter().map(|(b1, b2)| b2.saturating_sub(*b1)).sum();
+    if (crop_start > 0 || crop_end < h || splice_removed > 0)
+        && crop_end.saturating_sub(crop_start) > splice_removed + 16
+    {
+        *img = crop_and_splice_image(img, crop_start, crop_end, &spliced_bands);
         report.crop_top = crop_start;
         report.crop_bottom = h - crop_end;
+        report.spliced_removed_height = splice_removed;
+        report.spliced_bands = spliced_bands;
     }
 
     report
@@ -624,7 +856,10 @@ fn classify_midpage_credit(text_box: BBox, cluster_text: &str) -> MidpageCreditK
     let is_nyx_pill = compact_no_ws.contains("nyxscans") || compact_no_ws.contains("nyxscan");
     let is_lunatoons_pill =
         compact_no_ws.contains("lunatoons") || compact_no_ws.contains("lunatoon");
-    if is_rinko_domain_pill || is_nyx_pill || is_lunatoons_pill {
+    let is_divascans_pill = compact_no_ws.contains("divascans")
+        || compact_no_ws.contains("divascan")
+        || compact_no_ws.contains("divatoon");
+    if is_rinko_domain_pill || is_nyx_pill || is_lunatoons_pill || is_divascans_pill {
         return MidpageCreditKind::CompactPill;
     }
     // Stacked decorative watermark (`RINKO COMICS.COM`, `RINKO COMCS.COM`, `RIN KO CONHICS.COM`)
@@ -777,7 +1012,9 @@ fn replace_midpage_credit_item(
 
     let lc_cluster = cluster_text.trim().to_ascii_lowercase();
     let is_lunatoons = lc_cluster.contains("lunatoon");
+    let is_divascans = lc_cluster.contains("diva");
     let (pad_l, pad_r, pad_t, pad_b) = match kind {
+        MidpageCreditKind::CompactPill if is_divascans => (18, 18, 22, 14),
         MidpageCreditKind::CompactPill if is_lunatoons => (76, 28, 24, 24),
         MidpageCreditKind::CompactPill => (104, 44, 38, 34),
         MidpageCreditKind::WidePill => (128, 64, 42, 42),
@@ -2413,6 +2650,96 @@ mod tests {
         // Both panels stay 100% untouched
         assert_eq!(*img_clean.get_pixel(360, 200), Rgb([140, 175, 210]));
         assert_eq!(*img_clean.get_pixel(360, 700), Rgb([195, 160, 130]));
+    }
+
+    #[test]
+    fn ch5_divascans_watermark_and_midpage_qr_promo_splice() {
+        // Case 2: Divascans.org (with missing dot `Divascansorg`) must be confirmed credit + CompactPill
+        assert!(confirmed_credit("Divascansorg"));
+        assert!(confirmed_credit("Divascans.org"));
+        assert!(confirmed_credit("DIVATOON.COM"));
+        assert!(confirmed_credit("FIND US!"));
+        assert!(confirmed_credit("THROUGH SCANNING THE"));
+        assert!(confirmed_credit("FOLLOWING OR CODE"));
+        assert!(confirmed_credit("OUR CURRENT LINKIS:"));
+        assert!(confirmed_credit("SCAN ME!"));
+        assert_eq!(
+            classify_midpage_credit(BBox::new(526, 9658, 236, 55), "Divascansorg"),
+            MidpageCreditKind::CompactPill
+        );
+
+        // Case 4: Mid-chapter full-width QR promo card bounded by pure white gutters must be
+        // detected as `mid_promo_banners` and physically spliced out cleanly!
+        let mut img = RgbImage::from_pixel(720, 1400, Rgb([255, 255, 255]));
+        // Top comic panel y=40..420
+        for y in 40..420u32 {
+            for x in 20..700u32 {
+                img.put_pixel(x, y, Rgb([110, 140, 170]));
+            }
+        }
+        // White gutter y=420..500 (80px)
+        // Mid-chapter QR promo card y=500..880 (380px tall, gray/blue box with QR code)
+        for y in 500..880u32 {
+            for x in 100..620u32 {
+                img.put_pixel(x, y, Rgb([40, 42, 48]));
+            }
+        }
+        // White gutter y=880..960 (80px)
+        // Bottom comic panel y=960..1360
+        for y in 960..1360u32 {
+            for x in 20..700u32 {
+                img.put_pixel(x, y, Rgb([180, 150, 130]));
+            }
+        }
+        let mk_reg = |id: &str, text: &str, x: i32, y: i32, w: i32, h: i32| OcrRegion {
+            id: id.into(),
+            text: text.into(),
+            confidence: 0.96,
+            bbox: BBox::new(x, y, w, h),
+            polygon: vec![],
+            angle_deg: 0.0,
+            block_id: None,
+        };
+        let ocr = OcrResult {
+            width: 720,
+            height: 1400,
+            region_count: 7,
+            regions: vec![
+                mk_reg("d1", "Real comic dialogue above", 120, 180, 260, 28),
+                mk_reg("q1", "FIND US!", 300, 520, 120, 28),
+                mk_reg("q2", "THROUGH SCANNING THE", 220, 560, 280, 24),
+                mk_reg("q3", "FOLLOWING OR CODE", 240, 590, 240, 24),
+                mk_reg("q4", "OUR CURRENT LINKIS:", 240, 640, 240, 24),
+                mk_reg("q5", "DIVATOON.COM", 250, 675, 220, 28),
+                mk_reg("q6", "SCAN ME!", 300, 820, 120, 26),
+                mk_reg("d2", "Real comic dialogue below", 120, 1120, 260, 28),
+            ],
+            seconds: 0.0,
+            peak_rss_mb: 0.0,
+            backend: "test".into(),
+            text_blocks: vec![],
+        };
+        let bands = detect_credit_card_bands(&img, &ocr);
+        assert!(bands.intro_bottom_y.is_none());
+        assert!(bands.outro_top_y.is_none());
+        assert_eq!(bands.mid_promo_banners, vec![(500, 880)]);
+
+        let rep = replace_scanlator_branding(
+            &mut img,
+            &ocr,
+            Path::new("nonexistent-logo.png"),
+            Path::new("nonexistent-banner.png"),
+        );
+        assert_eq!(rep.spliced_removed_height, 380);
+        assert_eq!(rep.pills_replaced, 0, "spliced QR promo text must not be pill-stamped");
+        assert_eq!(img.height(), 1400 - 380);
+        // Top panel stays intact, bottom panel shifts up cleanly by 380px
+        assert_eq!(*img.get_pixel(360, 200), Rgb([110, 140, 170]));
+        assert_eq!(*img.get_pixel(360, 960 - 380 + 100), Rgb([180, 150, 130]));
+        // Coordinate remapping check
+        assert_eq!(map_y_after_crop_and_splice(180, 0, 1400, &rep.spliced_bands), Some(180));
+        assert_eq!(map_y_after_crop_and_splice(600, 0, 1400, &rep.spliced_bands), None);
+        assert_eq!(map_y_after_crop_and_splice(1120, 0, 1400, &rep.spliced_bands), Some(1120 - 380));
     }
 }
 

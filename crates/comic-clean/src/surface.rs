@@ -121,13 +121,20 @@ fn classify_group_surface(img: &RgbImage, group: &DialogueGroup) -> SurfaceRegio
     // Use both standard deviation, outlier-tolerant ring inlier ratio, and interior pure-white
     // fraction so wide 1-line white-gutter narration touching a panel border on 1 edge does NOT
     // fall into LaMa!
+    // HOWEVER, if the text genuinely straddles a panel border (one horizontal edge sits on a
+    // pure-white gutter while the opposite edge extends INTO dark/colored panel artwork),
+    // never flat-fill it — route to Artwork so MI-GAN/LaMa erases only the letters and
+    // preserves the panel border & dark artwork seamlessly.
+    let straddles_panel_border = box_straddles_light_and_dark_panel(img, bbox);
     let ring_inliers = sample_border_inlier_fraction(img, bbox, fill_rgb, 28.0);
     let ring_white = sample_border_inlier_fraction(img, bbox, [255, 255, 255], 36.0);
-    let is_white_gutter_narration = interior_white >= 0.52 && ring_white >= 0.48;
-    if border_std <= 14.0
-        || is_white_gutter_narration
-        || (fill_luma >= 225.0 && ring_inliers >= 0.82)
-        || (fill_luma <= 45.0 && ring_inliers >= 0.85)
+    let is_white_gutter_narration =
+        !straddles_panel_border && interior_white >= 0.52 && ring_white >= 0.48;
+    if !straddles_panel_border
+        && (border_std <= 14.0
+            || is_white_gutter_narration
+            || (fill_luma >= 225.0 && ring_inliers >= 0.82)
+            || (fill_luma <= 45.0 && ring_inliers >= 0.85))
     {
         let final_fill = if is_white_gutter_narration && fill_luma < 235.0 {
             [255, 255, 255]
@@ -349,6 +356,21 @@ fn grow_enclosed_light_bubble(img: &RgbImage, bbox: BBox) -> Option<(BBox, Vec<u
         && tight_bbox.height > bbox.height * 6
         && tight_bbox.height > 200
         && (tight_bbox.center_y() - bbox.center_y()).abs() > (bbox.height as f64) * 2.5 + 35.0
+    {
+        return None;
+    }
+    // Reject porous sunburst/flash bubble flood-fills that leak through hairline radial spokes
+    // into an adjacent white panel wall (ballooning >2.5x text width in BOTH left & right
+    // directions while remaining pinned to the top or bottom edge, e.g. `SHE'S STILL REALLY QUIET.`).
+    let left_margin = (bbox.x - tight_bbox.x).max(0);
+    let right_margin = (tight_bbox.right() - bbox.right()).max(0);
+    let top_margin = (bbox.y - tight_bbox.y).max(0);
+    let bot_margin = (tight_bbox.bottom() - bbox.bottom()).max(0);
+    if tight_bbox.width >= 360
+        && tight_bbox.width * 10 > bbox.width * 25
+        && left_margin >= 110
+        && right_margin >= 110
+        && ((top_margin <= 18 && bot_margin >= 55) || (bot_margin <= 18 && top_margin >= 55))
     {
         return None;
     }
@@ -944,29 +966,30 @@ fn partition_shared_bubble_regions(groups: &[DialogueGroup], regions: &mut [Surf
         let mut modified = false;
         let self_bbox = groups[i].bbox;
 
-        // Pass 1: Voronoi partition against enclosed siblings (with 3px half-gap -> 6px total gap)
-        if !enclosed_siblings.is_empty() {
-            for ly in 0..mh {
-                let gy = ib.y + ly as i32;
-                for lx in 0..mw {
-                    let idx = ly * mw + lx;
-                    if mask[idx] == 0 {
-                        continue;
+        // Pass 1: Voronoi partition against BOTH enclosed and unenclosed siblings (with 3px
+        // half-gap -> 6px total gap) so diagonal connected double-lobe bubbles where one lobe
+        // fell back to non-enclosed (e.g. `WELL...` + `HAHA...`) still cleanly split the lower
+        // lobe off from `self`'s `interior_mask` instead of dragging `self`'s text onto the neck!
+        for ly in 0..mh {
+            let gy = ib.y + ly as i32;
+            for lx in 0..mw {
+                let idx = ly * mw + lx;
+                if mask[idx] == 0 {
+                    continue;
+                }
+                let gx = ib.x + lx as i32;
+                let d_self = dist_to_bbox(gx, gy, self_bbox);
+                let mut closer_to_sibling = false;
+                for sb in enclosed_siblings.iter().chain(unenclosed_siblings.iter()) {
+                    let d_other = dist_to_bbox(gx, gy, *sb);
+                    if d_other < d_self + 3.0 && d_self > 0.0 {
+                        closer_to_sibling = true;
+                        break;
                     }
-                    let gx = ib.x + lx as i32;
-                    let d_self = dist_to_bbox(gx, gy, self_bbox);
-                    let mut closer_to_sibling = false;
-                    for sb in &enclosed_siblings {
-                        let d_other = dist_to_bbox(gx, gy, *sb);
-                        if d_other < d_self + 3.0 && d_self > 0.0 {
-                            closer_to_sibling = true;
-                            break;
-                        }
-                    }
-                    if closer_to_sibling {
-                        mask[idx] = 0;
-                        modified = true;
-                    }
+                }
+                if closer_to_sibling {
+                    mask[idx] = 0;
+                    modified = true;
                 }
             }
         }
@@ -1011,6 +1034,55 @@ fn partition_shared_bubble_regions(groups: &[DialogueGroup], regions: &mut [Surf
             }
         }
     }
+}
+
+/// Returns `true` when `bbox` straddles a panel border between a pure-white gutter and dark/colored
+/// panel artwork (one horizontal edge is bright white while the opposite horizontal edge BOTH just
+/// inside and just outside `bbox` sits on dark/colored panel artwork).
+fn box_straddles_light_and_dark_panel(img: &RgbImage, bbox: BBox) -> bool {
+    let (w, h) = img.dimensions();
+    if w < 16 || h < 16 || bbox.width < 16 || bbox.height < 20 {
+        return false;
+    }
+    let sx1 = bbox.x.clamp(0, w as i32 - 1) as u32;
+    let sx2 = bbox.right().clamp(sx1 as i32 + 1, w as i32) as u32;
+    let sample_row = |y: i32| -> (f32, f32) {
+        let sy = y.clamp(0, h as i32 - 1) as u32;
+        let mut lumas = Vec::with_capacity((sx2 - sx1) as usize);
+        let mut dark = 0usize;
+        for x in sx1..sx2 {
+            let p = img.get_pixel(x, sy);
+            let l = rgb_luma([p[0], p[1], p[2]]);
+            lumas.push(l);
+            if l < 185.0 {
+                dark += 1;
+            }
+        }
+        if lumas.is_empty() {
+            return (255.0, 0.0);
+        }
+        lumas.sort_by(|a, b| a.total_cmp(b));
+        (lumas[lumas.len() / 2], dark as f32 / lumas.len() as f32)
+    };
+
+    let (top_out_l, top_out_dark) = sample_row(bbox.y - 2);
+    let (top_in_l, top_in_dark) = sample_row(bbox.y + 1);
+    let (bot_in_l, bot_in_dark) = sample_row(bbox.bottom() - 2);
+    let (bot_out_l, bot_out_dark) = sample_row(bbox.bottom() + 2);
+
+    let top_white_bot_dark = top_out_l >= 230.0
+        && top_out_dark <= 0.15
+        && bot_in_l < 190.0
+        && bot_in_dark >= 0.55
+        && bot_out_l < 190.0
+        && bot_out_dark >= 0.55;
+    let bot_white_top_dark = bot_out_l >= 230.0
+        && bot_out_dark <= 0.15
+        && top_in_l < 190.0
+        && top_in_dark >= 0.55
+        && top_out_l < 190.0
+        && top_out_dark >= 0.55;
+    top_white_bot_dark || bot_white_top_dark
 }
 
 #[cfg(test)]
@@ -1323,5 +1395,94 @@ mod tests {
             grow_enclosed_light_bubble(&img, coffee_box).is_none(),
             "off-center heading on tall menu board must NOT flood as an enclosed speech bubble"
         );
+    }
+
+    #[test]
+    fn ch5_sunburst_leak_double_lobe_voronoi_and_panel_straddle() {
+        // Case 2b: Porous sunburst flash bubble (`SHE'S STILL REALLY QUIET.`) leaking into white panel wall
+        let mut sunburst = RgbImage::from_pixel(600, 320, Rgb([40, 40, 40]));
+        for y in 40..217u32 {
+            for x in 20..511u32 {
+                sunburst.put_pixel(x, y, Rgb([250, 250, 250]));
+            }
+        }
+        let quiet_box = BBox::new(177, 50, 146, 83);
+        assert!(
+            grow_enclosed_light_bubble(&sunburst, quiet_box).is_none(),
+            "asymmetric wide porous sunburst leak must be rejected"
+        );
+
+        // Case 2a: Diagonal double-lobe bubble where upper lobe (`WELL...`) is enclosed and
+        // lower-right lobe (`HAHA...`) is unenclosed: Voronoi partition must split off the lower lobe!
+        let mut dbl = RgbImage::from_pixel(460, 460, Rgb([40, 40, 40]));
+        // Upper-left lobe (60..240, 40..220) connected via neck to lower-right lobe (180..360, 180..360)
+        for y in 40..220u32 {
+            for x in 60..240u32 {
+                dbl.put_pixel(x, y, Rgb([252, 252, 252]));
+            }
+        }
+        for y in 180..360u32 {
+            for x in 180..360u32 {
+                dbl.put_pixel(x, y, Rgb([252, 252, 252]));
+            }
+        }
+        let g_upper = DialogueGroup {
+            id: "b1".into(),
+            text: "WELL...".into(),
+            translation: "YAH...".into(),
+            bbox: BBox::new(100, 110, 98, 32),
+            region_ids: vec!["r1".into()],
+            region_bboxes: vec![BBox::new(100, 110, 98, 32)],
+            confidence: 0.95,
+            is_promo: false,
+            is_sfx: false,
+        };
+        let g_lower = DialogueGroup {
+            id: "b2".into(),
+            text: "HAHA...".into(),
+            translation: "HAHA...".into(),
+            bbox: BBox::new(225, 250, 88, 28),
+            region_ids: vec!["r2".into()],
+            region_bboxes: vec![BBox::new(225, 250, 88, 28)],
+            confidence: 0.95,
+            is_promo: false,
+            is_sfx: false,
+        };
+        let r_upper = classify_group_surface(&dbl, &g_upper);
+        let mut r_lower = classify_group_surface(&dbl, &g_lower);
+        // Simulate lower lobe failing enclosed flood-fill (enc=false) just like Ch. 5 strip 006!
+        r_lower.is_enclosed = false;
+        r_lower.interior_mask = None;
+        assert!(r_upper.is_enclosed);
+        let mut regions = vec![r_upper, r_lower];
+        partition_shared_bubble_regions(&[g_upper, g_lower], &mut regions);
+        assert!(
+            regions[0].interior_bbox.bottom() <= 235,
+            "upper lobe must be split cleanly from unenclosed lower lobe: {:?}",
+            regions[0].interior_bbox
+        );
+
+        // Case 5: Text straddling pure-white top gutter and dark night panel bottom -> Artwork (NOT FlatLightBubble!)
+        let mut straddle = RgbImage::from_pixel(300, 260, Rgb([254, 254, 254]));
+        for y in 150..260u32 {
+            for x in 0..300u32 {
+                straddle.put_pixel(x, y, Rgb([55, 68, 88]));
+            }
+        }
+        let g_straddle = DialogueGroup {
+            id: "b3".into(),
+            text: "I was only curious, so don't worry too much about it.".into(),
+            translation: "Aku cuma penasaran, jadi nggak usah terlalu dipikirin.".into(),
+            bbox: BBox::new(50, 53, 165, 140),
+            region_ids: vec!["r3".into()],
+            region_bboxes: vec![BBox::new(50, 53, 165, 140)],
+            confidence: 0.96,
+            is_promo: false,
+            is_sfx: false,
+        };
+        let surf_straddle = classify_group_surface(&straddle, &g_straddle);
+        assert_eq!(surf_straddle.kind, SurfaceKind::Artwork);
+        assert!(!surf_straddle.safe_for_flat_fill);
+        assert!(surf_straddle.eligible_for_lama);
     }
 }

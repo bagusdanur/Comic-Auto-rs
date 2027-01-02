@@ -1252,8 +1252,14 @@ pub fn should_skip_tiny_sfx(text: &str, is_sfx: bool) -> bool {
     ) {
         return true;
     }
-    // For tiny <=3 char fragments flagged `is_sfx`, skip unless it is a recognized short dialogue word
+    // For tiny <=3 char fragments flagged `is_sfx`, skip unless it is a recognized short dialogue
+    // word, an apostrophe contraction (`...IT'S`, `I'M`, `I'D`), or carries ellipsis (`..`/`…`).
     if is_sfx && char_len <= 3 && alnum.is_ascii() {
+        let has_contraction_or_ellipsis =
+            trimmed.contains('\'') || trimmed.contains('’') || trimmed.contains("..") || trimmed.contains('…');
+        if has_contraction_or_ellipsis && char_len >= 2 {
+            return false;
+        }
         let keep_dialogue = matches!(
             lc.as_str(),
             "no" | "yes" | "ok" | "oh" | "ah" | "eh" | "uh" | "um" | "hi" | "hey" | "bye" | "why"
@@ -1262,6 +1268,10 @@ pub fn should_skip_tiny_sfx(text: &str, is_sfx: bool) -> bool {
                 | "wow" | "yay" | "ugh" | "ow" | "oof" | "all" | "not" | "too" | "bad" | "mad"
                 | "and" | "but" | "so" | "or" | "yet" | "for" | "nor" | "yep" | "nah" | "hmm"
                 | "uhm" | "out" | "off" | "one" | "two" | "did" | "can" | "was" | "are" | "had"
+                | "its" | "im" | "id" | "ive" | "ill" | "hes" | "day" | "her" | "him" | "his"
+                | "our" | "way" | "say" | "saw" | "see" | "let" | "get" | "got" | "try" | "ask"
+                | "cry" | "far" | "big" | "old" | "new" | "sad" | "hot" | "fun" | "man" | "god"
+                | "yah" | "heh" | "hah" | "erm" | "uhh" | "ahh" | "ohh"
         );
         return !keep_dialogue;
     }
@@ -1295,6 +1305,9 @@ mod tests {
         assert!(!should_skip_tiny_sfx("WHY?", true));
         assert!(!should_skip_tiny_sfx("AND...", true));
         assert!(!should_skip_tiny_sfx("BUT...", true));
+        assert!(!should_skip_tiny_sfx("...IT'S", true));
+        assert!(!should_skip_tiny_sfx("I'M", true));
+        assert!(!should_skip_tiny_sfx("DAY,", true));
         assert!(!should_skip_tiny_sfx("Huff??", false));
         assert!(!should_skip_tiny_sfx("WAIT!", false));
         // 1-syllable Korean & CJK dialogue MUST NEVER be skipped

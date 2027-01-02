@@ -46,6 +46,26 @@ pub fn extract_source_colors(
         }
     }
 
+    // Panel-border-straddling ambient text (e.g. upper lines over pure-white gutter, lower lines
+    // crossing into a dark night panel, or vice versa): render crisp dark ink with a 3px white
+    // halo so every line stays 100% legible across both the white gutter and the dark panel.
+    if matches!(surface.kind, SurfaceKind::Artwork | SurfaceKind::OrnateFrame)
+        && b.width >= 20
+        && b.height >= 24
+    {
+        let top_y = (b.y - 2).clamp(0, h as i32 - 1) as u32;
+        let bot_y = (b.bottom() + 2).clamp(0, h as i32 - 1) as u32;
+        let top_luma = edge_median_luma(reference, b.x as u32, b.right() as u32, top_y);
+        let bot_luma = edge_median_luma(reference, b.x as u32, b.right() as u32, bot_y);
+        if (top_luma >= 228.0 && bot_luma <= 180.0) || (bot_luma >= 228.0 && top_luma <= 180.0) {
+            return TextStyleColors {
+                text_rgb: [15, 15, 15],
+                stroke_width: 3,
+                stroke_rgb: [250, 250, 250],
+            };
+        }
+    }
+
     // White-fill + dark-outline subtitle/karaoke lyrics on bright/medium video/artwork backgrounds:
     // preserve white fill + crisp dark outline instead of flipping to black text!
     if matches!(surface.kind, SurfaceKind::Artwork | SurfaceKind::OrnateFrame)
@@ -126,6 +146,25 @@ pub fn extract_source_colors(
             stroke_rgb: [255, 255, 255],
         },
     }
+}
+
+fn edge_median_luma(img: &RgbImage, x1: u32, x2: u32, y: u32) -> f32 {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 || y >= h {
+        return 255.0;
+    }
+    let sx1 = x1.min(w.saturating_sub(1));
+    let sx2 = x2.min(w).max(sx1 + 1);
+    let mut lumas = Vec::with_capacity((sx2 - sx1) as usize);
+    for x in sx1..sx2 {
+        let p = img.get_pixel(x, y);
+        lumas.push(luma([p[0], p[1], p[2]]));
+    }
+    if lumas.is_empty() {
+        return 255.0;
+    }
+    lumas.sort_by(|a, b| a.total_cmp(b));
+    lumas[lumas.len() / 2]
 }
 
 fn luma(rgb: [u8; 3]) -> f32 {

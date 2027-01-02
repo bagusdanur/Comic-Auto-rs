@@ -33,7 +33,7 @@ fn promo_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:luacomic\.(?:org|net|com)|luna\s*toons?|lunatoons|nyx\s*scans?|nyxscans|mgeko|mangageko|manhuaus|kunmanga|rin[krd][oc0]\s*c?o?[nm][hi1l]?[ce]?s?|rinkocomics|rinko\s*comics?|conhics\.com|comcs\.com|ken\s*comics?|ken\s*scans?|luster\s*scans?|asura\s*scans?|thunder\s*scans?|en-thunderscans|vortex\s*scans?|mist\s*scans?|ecomix\.com|staff\s+worked\s+on\s+this\s+chapter|worked\s+on\s+this\s+chapter|read\s+(?:only\s+)?at|read\s+this\s+ser[il]es|read\s+the\s+chapter\s+on|support\s+us|your\s+support\s+means|reader\s+that\s+does\s+not\s+support|website\s*has\s*been\s*detected|continuing\s+to\s+publish|quality\s+and\s+translation|discor[do]\.gg/|dsc\.gg/|patreon\.com|\.org\b|\.com\b|\.net\b|^\s*(?:a?\s*warning!?|reach\s+out!?|rinko|rinkc|inko|rink|cs\.com|ics\.com)\s*$)",
+            r"(?i)(?:luacomic\.(?:org|net|com)|luna\s*toons?|lunatoons|nyx\s*scans?|nyxscans|diva\s*scans?(?:\.?org|\.?com)?|diva\s*toons?(?:\.?com|\.?org)?|ivatoon\.com|mgeko|mangageko|manhuaus|kunmanga|rin[krd][oc0]\s*c?o?[nm][hi1l]?[ce]?s?|rinkocomics|rinko\s*comics?|conhics\.com|comcs\.com|ken\s*comics?|ken\s*scans?|luster\s*scans?|asura\s*scans?|thunder\s*scans?|en-thunderscans|vortex\s*scans?|mist\s*scans?|ecomix\.com|staff\s+worked\s+on\s+this\s+chapter|worked\s+on\s+this\s+chapter|read\s+(?:only\s+)?at|read\s+this\s+ser[il]es|read\s+the\s+chapter\s+on|support\s+us|your\s+support\s+means|reader\s+that\s+does\s+not\s+support|website\s*has\s*been\s*detected|continuing\s+to\s+publish|quality\s+and\s+translation|through\s+scanning|following\s+[qo]r\s+code|our\s+current\s+link|discor[do]\.gg/|dsc\.gg/|patreon\.com|\.org\b|\.com\b|\.net\b|^\s*(?:a?\s*warning!?|reach\s+out!?|find\s+us!?|scan\s+me!?|rinko|rinkc|inko|rink|cs\.com|ics\.com)\s*$)",
         )
         .unwrap()
     })
@@ -865,10 +865,6 @@ fn should_merge_vertical_same_ctd(a: &BBox, b: &BBox) -> bool {
 fn should_merge_lines(a: &BBox, b: &BBox) -> bool {
     let min_h = a.height.min(b.height).max(8) as f64;
     let max_h = a.height.max(b.height).max(8) as f64;
-    // Reject distinct font scales (e.g. giant emphasis `I'M SCREWED.` h=65 vs small thought h=32)
-    if max_h / min_h > 1.52 {
-        return false;
-    }
 
     // Horizontal overlap or tight horizontal proximity
     let x_overlap = (a.right().min(b.right()) - a.x.max(b.x)) as f64;
@@ -878,6 +874,19 @@ fn should_merge_lines(a: &BBox, b: &BBox) -> bool {
     // Vertical gap between lines
     let y_overlap = (a.bottom().min(b.bottom()) - a.y.max(b.y)) as f64;
     let y_gap = (-y_overlap).max(0.0);
+
+    // Reject distinct font scales (e.g. giant emphasis `I'M SCREWED.` h=65 vs small thought h=32).
+    // Allow up to 1.75x when BOTH lines are normal-scale (`max_h <= 40`), tightly stacked, and
+    // centered in the same column — handles a short last line whose bounding box is inflated by
+    // a descending comma/tail (e.g. `THE SAME TIME EVERY` h=21 + `DAY,` h=32).
+    let normal_scale_descender_line = max_h <= 40.0
+        && max_h / min_h <= 1.75
+        && y_gap <= min_h * 0.70
+        && x_overlap / min_w >= 0.70
+        && (a.center_x() - b.center_x()).abs() <= min_w * 0.50;
+    if max_h / min_h > 1.52 && !normal_scale_descender_line {
+        return false;
+    }
 
     // Case 1: Vertically stacked lines in the same bubble (require real overlap, not 4px corner graze,
     // and bound y_gap by `min_h * 1.15` normally, or `min_h * 1.45` for tightly centered same-scale
@@ -905,6 +914,26 @@ fn should_merge_lines(a: &BBox, b: &BBox) -> bool {
     false
 }
 
+fn sample_horizontal_edge_luma(img: &RgbImage, x1: i32, x2: i32, y: i32) -> f32 {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return 255.0;
+    }
+    let sy = y.clamp(0, h as i32 - 1) as u32;
+    let sx1 = x1.clamp(0, w as i32 - 1) as u32;
+    let sx2 = x2.clamp(sx1 as i32 + 1, w as i32) as u32;
+    let mut lumas = Vec::with_capacity((sx2 - sx1) as usize);
+    for x in sx1..sx2 {
+        let p = img.get_pixel(x, sy);
+        lumas.push(0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32);
+    }
+    if lumas.is_empty() {
+        return 255.0;
+    }
+    lumas.sort_by(|a, b| a.total_cmp(b));
+    lumas[lumas.len() / 2]
+}
+
 fn should_merge_lines_with_image(a: &BBox, b: &BBox, img: Option<&RgbImage>) -> bool {
     if !should_merge_lines(a, b) {
         return false;
@@ -923,14 +952,43 @@ fn should_merge_lines_with_image(a: &BBox, b: &BBox, img: Option<&RgbImage>) -> 
     // Reject merging a pure white speech-bubble interior with a dark/saturated exterior surface
     // (e.g. dojo signboard next to speech bubble, or blue phone sender label next to white chat bubble),
     // while allowing smooth pale pastel gradient narration boxes (`luma > 205`, `|luma_diff| < 25`,
-    // e.g. light-blue translucent box fading from `[203,229,245]` to `[226,238,247]`).
+    // e.g. light-blue translucent box fading from `[203,229,245]` to `[226,238,247]`),
+    // AND allowing continuous ambient text that straddles a white-gutter / dark-panel border
+    // where the two facing edges BOTH already sit inside the same dark/colored panel!
     let luma_diff = (bg_a.0 - bg_b.0).abs();
     let a_white = bg_a.0 >= 232.0 && bg_a.1 <= 18.0;
     let b_white = bg_b.0 >= 232.0 && bg_b.1 <= 18.0;
     let a_colored_or_dark = bg_a.0 <= 205.0 || (bg_a.1 >= 44.0 && luma_diff >= 25.0);
     let b_colored_or_dark = bg_b.0 <= 205.0 || (bg_b.1 >= 44.0 && luma_diff >= 25.0);
+    let mut continuous_straddle_dark = false;
     if (a_white && b_colored_or_dark) || (b_white && a_colored_or_dark) {
-        return false;
+        let (top, bot) = if a.y <= b.y { (a, b) } else { (b, a) };
+        let y_gap = (bot.y - top.bottom()).max(0);
+        let min_h = top.height.min(bot.height).max(8) as f64;
+        let max_h = top.height.max(bot.height).max(8) as f64;
+        let min_w = top.width.min(bot.width).max(1) as f64;
+        let ov_x1 = top.x.max(bot.x);
+        let ov_x2 = top.right().min(bot.right());
+        let geom_ok = y_gap <= 14
+            && max_h / min_h <= 1.35
+            && (top.center_x() - bot.center_x()).abs() <= min_w * 0.30
+            && ov_x2 > ov_x1 + 16;
+        let (same_dark, same_white) = if geom_ok {
+            let top_facing = sample_horizontal_edge_luma(im, ov_x1, ov_x2, top.bottom() - 1);
+            let bot_facing = sample_horizontal_edge_luma(im, ov_x1, ov_x2, bot.y);
+            (
+                top_facing < 195.0
+                    && bot_facing < 195.0
+                    && (top_facing - bot_facing).abs() <= 55.0,
+                top_facing >= 220.0 && bot_facing >= 220.0,
+            )
+        } else {
+            (false, false)
+        };
+        continuous_straddle_dark = same_dark;
+        if !same_dark && !same_white {
+            return false;
+        }
     }
 
     // Check horizontally separated boxes (same row) for a dark vertical bubble/panel outline between them
@@ -966,7 +1024,7 @@ fn should_merge_lines_with_image(a: &BBox, b: &BBox, img: Option<&RgbImage>) -> 
     let gap_y1 = top.bottom().clamp(0, h as i32) as u32;
     let gap_y2 = bot.y.clamp(0, h as i32) as u32;
     if gap_y2 >= gap_y1 + 4 {
-        let both_dark_bubble = bg_a.0 <= 90.0 && bg_b.0 <= 90.0;
+        let both_dark_bubble = (bg_a.0 <= 90.0 && bg_b.0 <= 90.0) || continuous_straddle_dark;
         // Inset by 3-4px when gap is >= 10px so thick black drop-shadows/outlines hugging
         // white-outlined letters on artwork (e.g. `AND OUR / TANGLED TONGUES...`) are never
         // mistaken for a solid horizontal panel border!
@@ -1494,5 +1552,49 @@ mod tests {
         let g5 = group_ocr_regions_with_image(&c5, &art_img, &GroupingConfig::default());
         assert_eq!(g5.len(), 1, "outlined artwork 3-line sentence must merge cleanly: {:?}", g5);
         assert_eq!(g5[0].text, "AND OUR TANGLED TONGUES FELT SOFT AND WARM.");
+    }
+
+    #[test]
+    fn ch5_descender_line_divascans_promo_and_panel_straddle_merge() {
+        // Case 1: `THE SAME TIME EVERY` (h=21) + `DAY,` (h=32, ratio=1.524 due to descending comma)
+        let c1 = vec![
+            mk("r1", "SHE'D COME IN AT ALMOST", 232, 6427, 250, 21),
+            mk("r2", "THE SAME TIME EVERY", 244, 6457, 227, 21),
+            mk("r3", "DAY,", 335, 6487, 47, 32),
+        ];
+        let g1 = group_ocr_regions(&c1, &GroupingConfig::default());
+        assert_eq!(g1.len(), 1, "DAY, descender line must merge into parent bubble: {:?}", g1);
+        assert_eq!(g1[0].text, "SHE'D COME IN AT ALMOST THE SAME TIME EVERY DAY,");
+
+        // Case 2 & 4: Divascansorg and QR promo card anchors flagged is_promo
+        let c2 = vec![
+            mk("p1", "Divascansorg", 526, 9658, 236, 55),
+            mk("p2", "FIND US!", 340, 3250, 120, 28),
+            mk("p3", "THROUGH SCANNING THE", 280, 3300, 240, 24),
+            mk("p4", "FOLLOWING OR CODE", 290, 3330, 220, 24),
+            mk("p5", "OUR CURRENT LINKIS:", 290, 3380, 220, 24),
+            mk("p6", "DIVATOON.COM", 300, 3420, 200, 28),
+            mk("p7", "SCAN ME!", 340, 3550, 120, 26),
+        ];
+        let g2 = group_ocr_regions(&c2, &GroupingConfig::default());
+        assert!(g2.iter().all(|g| g.is_promo), "all Divascans/Divatoon QR promo lines must be is_promo: {:?}", g2);
+
+        // Case 5: Panel-border-straddling ambient text (`I was / only curious, so / don't worry too`
+        // spanning white gutter y<150 into dark night panel y>=150 + `much about it.` at y=165)
+        let mut straddle_img = RgbImage::from_pixel(300, 260, image::Rgb([254, 254, 254]));
+        for y in 150..260u32 {
+            for x in 0..300u32 {
+                straddle_img.put_pixel(x, y, image::Rgb([58, 72, 92]));
+            }
+        }
+        let c5 = vec![
+            mk("s1", "I was", 100, 79, 60, 24),
+            mk("s2", "only curious, so", 60, 108, 140, 24),
+            mk("s3", "don't worry too", 60, 137, 145, 26), // straddles y=150 border (white top, dark bottom)
+            mk("s4", "much about it.", 62, 165, 140, 27), // sits inside dark panel
+        ];
+        let g5 = group_ocr_regions_with_image(&c5, &straddle_img, &GroupingConfig::default());
+        assert_eq!(g5.len(), 1, "panel-straddling 4-line text must merge into 1 group: {:?}", g5);
+        assert_eq!(g5[0].text, "I was only curious, so don't worry too much about it.");
     }
 }

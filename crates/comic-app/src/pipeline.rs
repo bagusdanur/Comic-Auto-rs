@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, anyhow};
 use comic_branding::{
     LogoStampConfig, PageCrop, apply_full_page_branding_with_inpaint, build_chapter_webp_archive,
-    detect_credit_card_bands, is_promo_only_page, validate_quality_v2,
+    crop_and_splice_image, detect_credit_card_bands, is_promo_only_page,
+    map_y_after_crop_and_splice, validate_quality_v2,
 };
 use comic_clean::{CleanEngine, CleanEngineConfig, InpaintBackend, analyze_surfaces};
 use comic_core::{
@@ -314,6 +315,10 @@ impl PipelineRuntime {
                 || credit_bands
                     .pre_outro_wipe
                     .is_some_and(|(w1, w2)| gy >= w1 && gb <= w2)
+                || credit_bands
+                    .mid_promo_banners
+                    .iter()
+                    .any(|&(b1, b2)| gb > b1 && gy < b2)
             {
                 g.is_promo = true;
             }
@@ -574,38 +579,65 @@ impl PipelineRuntime {
         );
         durations.insert("BRANDING".into(), round2(t0.elapsed().as_secs_f64()));
 
-        // Keep cleaned.png and Bubble Editor coordinates aligned when top/bottom raw credit cards were cropped off.
+        // Keep cleaned.png and Bubble Editor coordinates aligned when top/bottom raw credit cards
+        // or mid-chapter QR promo banners were cropped/spliced out.
         let out_w = typeset_img.width();
         let out_h = typeset_img.height();
-        let clean_h = h.saturating_sub(brand_report.crop_top.saturating_add(brand_report.crop_bottom));
-        if brand_report.crop_top > 0 || brand_report.crop_bottom > 0 {
-            let crop_top = brand_report.crop_top;
-            let cropped_clean =
-                image::imageops::crop_imm(&cleaned_img, 0, crop_top, out_w, clean_h).to_image();
+        let crop_top = brand_report.crop_top;
+        let crop_end = h.saturating_sub(brand_report.crop_bottom);
+        let clean_h = crop_end
+            .saturating_sub(crop_top)
+            .saturating_sub(brand_report.spliced_removed_height);
+        if brand_report.crop_top > 0
+            || brand_report.crop_bottom > 0
+            || brand_report.spliced_removed_height > 0
+        {
+            let cropped_clean = crop_and_splice_image(
+                &cleaned_img,
+                crop_top,
+                crop_end,
+                &brand_report.spliced_bands,
+            );
             cropped_clean.save(page_meta_dir.join("cleaned.png"))?;
 
-            let top_i = crop_top as i32;
-            let end_i = (crop_top + clean_h) as i32;
             groups.retain_mut(|g| {
-                if g.bbox.bottom() <= top_i || g.bbox.y >= end_i {
+                let Some(ny) = map_y_after_crop_and_splice(
+                    g.bbox.y,
+                    crop_top,
+                    crop_end,
+                    &brand_report.spliced_bands,
+                ) else {
                     return false;
-                }
-                g.bbox.y -= top_i;
+                };
+                g.bbox.y = ny;
                 for rb in &mut g.region_bboxes {
-                    rb.y -= top_i;
+                    if let Some(rny) = map_y_after_crop_and_splice(
+                        rb.y,
+                        crop_top,
+                        crop_end,
+                        &brand_report.spliced_bands,
+                    ) {
+                        rb.y = rny;
+                    }
                 }
                 true
             });
             typeset_report.results.retain_mut(|r| {
-                if r.bbox.bottom() <= top_i || r.bbox.y >= end_i {
+                let Some(ny) = map_y_after_crop_and_splice(
+                    r.bbox.y,
+                    crop_top,
+                    crop_end,
+                    &brand_report.spliced_bands,
+                ) else {
                     return false;
-                }
-                r.bbox.y -= top_i;
+                };
+                r.bbox.y = ny;
                 true
             });
         }
         if brand_report.crop_top > 0
             || brand_report.crop_bottom > 0
+            || brand_report.spliced_removed_height > 0
             || brand_report.banner_appended_height > 0
         {
             typeset_report.output_dimensions = [out_w, out_h];
