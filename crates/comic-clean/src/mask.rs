@@ -116,7 +116,18 @@ pub fn build_glyph_mask_with_neural_and_siblings(
     }
 
     if !neural_only_artwork {
-        let sub_pad = if surface.safe_for_flat_fill { 4 } else { 3 };
+        let pure_white_enclosed = surface.is_enclosed
+            && surface.safe_for_flat_fill
+            && !surface.is_dark
+            && surface.kind == comic_core::SurfaceKind::FlatLightBubble
+            && fill_luma >= 248.0;
+        let sub_pad = if pure_white_enclosed {
+            6
+        } else if surface.safe_for_flat_fill {
+            4
+        } else {
+            3
+        };
         for sub in &sub_boxes {
             let sx1 = (sub.x - sub_pad - work_box.x).clamp(0, work_box.width) as usize;
             let sy1 = (sub.y - sub_pad - work_box.y).clamp(0, work_box.height) as usize;
@@ -142,6 +153,10 @@ pub fn build_glyph_mask_with_neural_and_siblings(
                     } else if surface.kind == comic_core::SurfaceKind::GradientBubble {
                         // Dark letters AND bright white outlines/halos on tinted gradient bubbles
                         (fill_luma - luma).abs() >= 20.0 || color_dist >= 44.0
+                    } else if pure_white_enclosed {
+                        // Pure-white enclosed speech bubble: also sweep faint JPEG/WebP ringing
+                        // around thick script/handwritten strokes (strictly clipped inside interior mask)
+                        fill_luma - luma >= 10.0 || color_dist >= 28.0
                     } else if surface.safe_for_flat_fill {
                         // Dark/colored lettering + soft anti-aliased fringe on light bubble/gutter
                         fill_luma - luma >= 18.0 || color_dist >= 50.0

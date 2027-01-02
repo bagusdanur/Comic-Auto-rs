@@ -830,6 +830,22 @@ impl PipelineRuntime {
                 prepare_joined_inputs(&source_pages, &job_root.join("prepared-joined-v1"), 15000, 4000)?;
         }
 
+        if raw_mode != "strict_original" && source_pages.len() > 1 {
+            let (rebalanced, healed) = comic_core::raw_join::rebalance_sliced_bubble_seams(
+                &source_pages,
+                &job_root.join("prepared-seam-fixed"),
+                480,
+            )?;
+            if healed > 0 {
+                info!(
+                    job_id = %job.id,
+                    healed_seams = healed,
+                    "Rebalanced strip seams that sliced directly through speech bubbles"
+                );
+                source_pages = rebalanced;
+            }
+        }
+
         let provider = ProviderKind::from_str_lossy(
             job.options
                 .get("provider")

@@ -334,7 +334,13 @@ impl CleanEngine {
             } else {
                 Vec::new()
             };
-            let dilation = if surface.eligible_for_lama { 4 } else { 3 };
+            let dilation = if surface.eligible_for_lama
+                || (is_enclosed_flat && !surface.is_dark && fill_luma >= 248.0)
+            {
+                4
+            } else {
+                3
+            };
             let (mask, mask_count) = build_glyph_mask_with_neural_and_siblings(
                 source,
                 work_box,

@@ -508,7 +508,7 @@ fn flood_fill_around_bbox<F>(
 where
     F: Fn(u8, u8, u8) -> bool,
 {
-    let (img_w, _img_h) = img.dimensions();
+    let (img_w, img_h) = img.dimensions();
     let cw = crop_box.width as usize;
     let ch = crop_box.height as usize;
     let mut mask = vec![0u8; cw * ch];
@@ -557,14 +557,35 @@ where
     }
 
     let mut count = queue.len();
-    let mut leaked_top_bot = false;
+    let mut leaked_interior_y = false;
+    let mut touched_img_top = false;
+    let mut touched_img_bot = false;
+    let mut top_edge_min_x = cw;
+    let mut top_edge_max_x = 0usize;
+    let mut bot_edge_min_x = cw;
+    let mut bot_edge_max_x = 0usize;
     let mut touched_left = false;
     let mut touched_right = false;
     let mut leaked_interior_x = false;
 
     while let Some((cx, cy)) = queue.pop_front() {
-        if cy == 0 || cy + 1 == ch {
-            leaked_top_bot = true;
+        if cy == 0 {
+            if crop_box.y == 0 {
+                touched_img_top = true;
+                top_edge_min_x = top_edge_min_x.min(cx);
+                top_edge_max_x = top_edge_max_x.max(cx);
+            } else {
+                leaked_interior_y = true;
+            }
+        }
+        if cy + 1 == ch {
+            if crop_box.bottom() as u32 >= img_h {
+                touched_img_bot = true;
+                bot_edge_min_x = bot_edge_min_x.min(cx);
+                bot_edge_max_x = bot_edge_max_x.max(cx);
+            } else {
+                leaked_interior_y = true;
+            }
         }
         if cx == 0 {
             if crop_box.x == 0 {
@@ -601,9 +622,18 @@ where
         }
     }
 
-    // Allow a speech bubble that is naturally clipped by ONE side edge of the panel (`x==0` XOR `x==img_w-1`),
-    // while still rejecting full-width white gutters (which touch BOTH left & right) or vertical/crop-window leaks!
-    let touches_edge = leaked_top_bot || leaked_interior_x || (touched_left && touched_right);
+    // Allow a speech bubble that is naturally clipped by ONE side edge (`x==0` XOR `x==img_w-1`)
+    // OR ONE vertical strip seam (`y==0` XOR `y==img_h-1`, strictly narrower than 85% of page width
+    // so full-width white gutters are still 100% rejected!), while rejecting any internal crop leaks.
+    let seam_span_too_wide = (touched_img_top
+        && (top_edge_max_x.saturating_sub(top_edge_min_x) + 1) * 100 >= (img_w as usize) * 85)
+        || (touched_img_bot
+            && (bot_edge_max_x.saturating_sub(bot_edge_min_x) + 1) * 100 >= (img_w as usize) * 85);
+    let touches_edge = leaked_interior_y
+        || leaked_interior_x
+        || (touched_left && touched_right)
+        || (touched_img_top && touched_img_bot)
+        || seam_span_too_wide;
 
     // Fill interior holes (where the dark/light text glyphs sat inside the bubble!)
     // Any pixel NOT reachable from crop outer border in the inverted mask belongs to the bubble interior.
@@ -1526,5 +1556,27 @@ mod tests {
         assert_eq!(surf_straddle.kind, SurfaceKind::Artwork);
         assert!(!surf_straddle.safe_for_flat_fill);
         assert!(surf_straddle.eligible_for_lama);
+
+        // Seam-clipped top-edge white bubble (bounded horizontally inside black background, clipped at y=0)
+        let mut seam_img = RgbImage::from_pixel(720, 400, Rgb([0, 0, 0]));
+        for y in 0..220u32 {
+            for x in 220..680u32 {
+                seam_img.put_pixel(x, y, Rgb([255, 255, 255]));
+            }
+        }
+        let g_seam = DialogueGroup {
+            id: "b-seam".into(),
+            text: "IT'S NORMAL FOR A TEACHER".into(),
+            translation: "WAJAR GURU".into(),
+            bbox: BBox::new(298, 21, 320, 120),
+            region_ids: vec!["rs".into()],
+            region_bboxes: vec![BBox::new(298, 21, 320, 120)],
+            confidence: 0.98,
+            is_promo: false,
+            is_sfx: false,
+        };
+        let surf_seam = classify_group_surface(&seam_img, &g_seam);
+        assert!(surf_seam.is_enclosed, "top-seam clipped bounded white bubble must be enclosed");
+        assert_eq!(surf_seam.interior_bbox.y, 0);
     }
 }

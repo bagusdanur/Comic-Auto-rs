@@ -862,7 +862,7 @@ fn should_merge_vertical_same_ctd(a: &BBox, b: &BBox) -> bool {
 }
 
 /// Decide whether two OCR line boxes belong to the same speech bubble/caption.
-fn should_merge_lines(a: &BBox, b: &BBox) -> bool {
+fn should_merge_lines_edge_aware(a: &BBox, b: &BBox, img_h: Option<i32>) -> bool {
     let min_h = a.height.min(b.height).max(8) as f64;
     let max_h = a.height.max(b.height).max(8) as f64;
 
@@ -879,12 +879,22 @@ fn should_merge_lines(a: &BBox, b: &BBox) -> bool {
     // Allow up to 1.75x when BOTH lines are normal-scale (`max_h <= 40`), tightly stacked, and
     // centered in the same column — handles a short last line whose bounding box is inflated by
     // a descending comma/tail (e.g. `THE SAME TIME EVERY` h=21 + `DAY,` h=32).
+    // Also allow up to 3.2x when one line is truncated directly at the top/bottom strip edge
+    // (`y <= 6` or `bottom >= img_h - 6`, e.g. `Du THINK` h=14 above `IT'S NORMAL FOR A` h=34).
     let normal_scale_descender_line = max_h <= 40.0
         && max_h / min_h <= 1.75
         && y_gap <= min_h * 0.70
         && x_overlap / min_w >= 0.70
         && (a.center_x() - b.center_x()).abs() <= min_w * 0.50;
-    if max_h / min_h > 1.52 && !normal_scale_descender_line {
+    let edge_clipped_line = img_h.is_some_and(|ih| {
+        let a_edge = a.y <= 6 || a.bottom() >= ih - 6;
+        let b_edge = b.y <= 6 || b.bottom() >= ih - 6;
+        (a_edge || b_edge)
+            && max_h / min_h <= 3.2
+            && y_gap <= max_h * 0.65
+            && x_overlap / min_w >= 0.50
+    });
+    if max_h / min_h > 1.52 && !normal_scale_descender_line && !edge_clipped_line {
         return false;
     }
 
@@ -896,7 +906,9 @@ fn should_merge_lines(a: &BBox, b: &BBox) -> bool {
     let tightly_centered_same_scale = max_h / min_h <= 1.22
         && x_overlap / min_w >= 0.65
         && (a.center_x() - b.center_x()).abs() <= min_w * 0.25;
-    let max_y_gap = if tightly_centered_same_scale {
+    let max_y_gap = if edge_clipped_line {
+        max_h * 0.65
+    } else if tightly_centered_same_scale {
         min_h * 1.45
     } else {
         min_h * 1.15
@@ -935,7 +947,7 @@ fn sample_horizontal_edge_luma(img: &RgbImage, x1: i32, x2: i32, y: i32) -> f32 
 }
 
 fn should_merge_lines_with_image(a: &BBox, b: &BBox, img: Option<&RgbImage>) -> bool {
-    if !should_merge_lines(a, b) {
+    if !should_merge_lines_edge_aware(a, b, img.map(|im| im.height() as i32)) {
         return false;
     }
     let Some(im) = img else {
@@ -1596,5 +1608,15 @@ mod tests {
         let g5 = group_ocr_regions_with_image(&c5, &straddle_img, &GroupingConfig::default());
         assert_eq!(g5.len(), 1, "panel-straddling 4-line text must merge into 1 group: {:?}", g5);
         assert_eq!(g5[0].text, "I was only curious, so don't worry too much about it.");
+
+        // Edge-clipped top line (In Her Eyes Ch. 9 strip 007: `Du THINK` h=14 at y=2 + `IT'S NORMAL FOR A` h=34 at y=21)
+        let edge_img = RgbImage::from_pixel(720, 300, image::Rgb([255, 255, 255]));
+        let c_edge = vec![
+            mk("e1", "Du THINK", 431, 2, 141, 14),
+            mk("e2", "IT'S NORMAL FOR A", 298, 21, 319, 34),
+            mk("e3", "TEACHER TO TAKE A", 298, 58, 321, 26),
+        ];
+        let g_edge = group_ocr_regions_with_image(&c_edge, &edge_img, &GroupingConfig::default());
+        assert_eq!(g_edge.len(), 1, "edge-clipped top line must merge into bubble: {:?}", g_edge);
     }
 }

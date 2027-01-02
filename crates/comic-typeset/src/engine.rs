@@ -195,7 +195,6 @@ impl TypesetEngine {
                 continue;
             };
 
-            let is_mixed_case_ui = is_mixed_case_ui_text(&group.text);
             let fill_luma = 0.299 * surface.fill_rgb[0] as f32
                 + 0.587 * surface.fill_rgb[1] as f32
                 + 0.114 * surface.fill_rgb[2] as f32;
@@ -204,6 +203,12 @@ impl TypesetEngine {
                 && (165.0..=244.0).contains(&fill_luma)
                 && surface.interior_bbox.height <= 165
                 && surface.interior_bbox.width <= 460;
+            // Use sans-serif UI font (`Barlow-Medium`) ONLY for compact tinted phone chat pills
+            // or non-enclosed screen UI/subtitles. Any enclosed comic speech bubble (pure-white
+            // oval, dark bubble, or spacious bubble) is ALWAYS comic dialogue on `CC Wild Words`
+            // even when the raw scan used mixed-case script/handwritten lettering!
+            let is_mixed_case_ui =
+                is_mixed_case_ui_text(&group.text) && (!surface.is_enclosed || is_tinted_chat_bubble);
 
             let active_font: &FontArc = if is_mixed_case_ui {
                 self.font_ui.as_ref().unwrap_or(&self.font_roman)
@@ -253,7 +258,7 @@ impl TypesetEngine {
 
             // Estimate source line height for min_scale_ratio floor (cap min_fs calculation at 38px so a
             // tall single-box detection never forces an unplayable min font size, while letting genuinely
-            // large unenclosed emphasis phrases like `I'M SCREWED.` keep their big visual hierarchy!).
+            // large emphasis phrases like `I'M SCREWED.` or giant `"I like you."` keep their big visual hierarchy!).
             let raw_src_line_h = if !group.region_bboxes.is_empty() {
                 let sum: i32 = group.region_bboxes.iter().map(|b| b.height).sum();
                 (sum as f32 / group.region_bboxes.len() as f32).clamp(14.0, 76.0)
@@ -274,6 +279,10 @@ impl TypesetEngine {
                 self.cfg
                     .max_font_size
                     .max(((raw_src_line_h * 1.02).round() as u32).min(66))
+            } else if surface.is_enclosed && raw_src_line_h >= 46.0 {
+                self.cfg
+                    .max_font_size
+                    .max(((raw_src_line_h * 0.88).round() as u32).min(54))
             } else {
                 self.cfg.max_font_size
             };
@@ -288,16 +297,16 @@ impl TypesetEngine {
             };
             let mut max_fs = ((raw_src_line_h * scale_mult).round() as u32)
                 .clamp(min_fs, effective_max_cap);
-            // When an enclosed speech bubble is spacious (e.g. Korean manhwa bubbles whose raw
-            // Hangul line height is small relative to the oval), let the font scale comfortably
-            // up to fill the bubble cleanly instead of sitting tiny in the middle!
+            // When an enclosed speech bubble is spacious (e.g. Korean manhwa bubbles or giant
+            // emotional script bubbles whose raw line height is small/large relative to the oval),
+            // let the font scale comfortably up to fill the bubble cleanly instead of sitting tiny!
             // Skip this boost for compact phone chat UI bubbles so chat text stays crisp & compact.
             if surface.is_enclosed && !(is_mixed_case_ui || is_tinted_chat_bubble) {
                 let bubble_h = surface.interior_bbox.height.max(1) as f32;
                 let bubble_w = surface.interior_bbox.width.max(1) as f32;
                 let bubble_fs_cap = ((bubble_h * 0.145).min(bubble_w * 0.11).round() as u32)
-                    .clamp(22, 34);
-                max_fs = max_fs.max(bubble_fs_cap).clamp(min_fs, self.cfg.max_font_size);
+                    .clamp(22, 42);
+                max_fs = max_fs.max(bubble_fs_cap).clamp(min_fs, effective_max_cap);
             }
 
             let colors = extract_source_colors(reference, group.bbox, surface);
@@ -1263,5 +1272,116 @@ mod tests {
                 "unexpected missing glyph for {ch:?}"
             );
         }
+    }
+
+    #[test]
+    fn mixed_case_script_speech_bubble_uses_large_comic_font_not_tiny_ui_sans() {
+        let font_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/wildwords/CC Wild Words Roman.ttf");
+        let engine = TypesetEngine::load(TypesetConfig {
+            font_roman: font_path,
+            ..Default::default()
+        })
+        .unwrap();
+        let cleaned = RgbImage::from_pixel(720, 600, Rgb([255, 255, 255]));
+        let reference = cleaned.clone();
+
+        // 1. Giant pure-white enclosed oval with mixed-case script `I like you.` (In Her Eyes Ch. 10)
+        let g_script = DialogueGroup {
+            id: "bubble-script".into(),
+            text: "I like you.".into(),
+            translation: "Aku suka kamu.".into(),
+            bbox: BBox::new(167, 250, 380, 94),
+            region_ids: vec!["r1".into()],
+            region_bboxes: vec![BBox::new(167, 250, 380, 94)],
+            confidence: 0.99,
+            is_promo: false,
+            is_sfx: false,
+        };
+        // 2. Compact gray phone chat pill (`#E7E6EB`) with mixed-case chat message
+        let g_chat = DialogueGroup {
+            id: "bubble-chat".into(),
+            text: "Thanks for walking me home today.".into(),
+            translation: "Makasih udah antar aku pulang hari ini.".into(),
+            bbox: BBox::new(110, 40, 210, 46),
+            region_ids: vec!["r2".into()],
+            region_bboxes: vec![BBox::new(110, 40, 210, 22)],
+            confidence: 0.98,
+            is_promo: false,
+            is_sfx: false,
+        };
+        let smap = SurfaceMap {
+            width: 720,
+            height: 600,
+            regions: vec![
+                SurfaceRegion {
+                    group_id: "bubble-script".into(),
+                    kind: SurfaceKind::FlatLightBubble,
+                    fill_rgb: [255, 255, 255],
+                    is_dark: false,
+                    is_enclosed: true,
+                    safe_for_flat_fill: true,
+                    eligible_for_lama: false,
+                    interior_bbox: BBox::new(114, 120, 493, 420),
+                    interior_mask: Some(vec![255u8; 493 * 420]),
+                },
+                SurfaceRegion {
+                    group_id: "bubble-chat".into(),
+                    kind: SurfaceKind::FlatLightBubble,
+                    fill_rgb: [231, 230, 235],
+                    is_dark: false,
+                    is_enclosed: true,
+                    safe_for_flat_fill: true,
+                    eligible_for_lama: false,
+                    interior_bbox: BBox::new(80, 20, 280, 96),
+                    interior_mask: Some(vec![255u8; 280 * 96]),
+                },
+            ],
+        };
+        let rem = RemovalReport {
+            input_dimensions: [720, 600],
+            output_dimensions: [720, 600],
+            seconds: 0.01,
+            changed_pixels: 500,
+            allowed_mask_pixels: 500,
+            outside_mask_changed_pixels: 0,
+            lama_batches: 0,
+            mode: "rust-deterministic".into(),
+            results: vec![
+                RemovalGroupReport {
+                    id: "bubble-script".into(),
+                    status: "CLEANED".into(),
+                    method: "flat_glyph_fill".into(),
+                    reason: None,
+                    changed_pixels: 300,
+                    bbox: g_script.bbox,
+                },
+                RemovalGroupReport {
+                    id: "bubble-chat".into(),
+                    status: "CLEANED".into(),
+                    method: "flat_glyph_fill".into(),
+                    reason: None,
+                    changed_pixels: 200,
+                    bbox: g_chat.bbox,
+                },
+            ],
+        };
+        let (_out, rep) = engine
+            .typeset_page(&cleaned, &reference, &[g_script, g_chat], &smap, &rem)
+            .unwrap();
+        let script_res = rep.results.iter().find(|r| r.id == "bubble-script").unwrap();
+        let chat_res = rep.results.iter().find(|r| r.id == "bubble-chat").unwrap();
+        assert!(
+            script_res.font_size >= 40,
+            "giant script speech bubble must render at large comic font size (>=40px), got {}",
+            script_res.font_size
+        );
+        assert_eq!(script_res.editor_alignment, "center");
+        assert!(
+            chat_res.font_size <= 20,
+            "compact gray phone chat pill must stay compact UI size (<=20px), got {}",
+            chat_res.font_size
+        );
+        assert_eq!(chat_res.editor_alignment, "left");
     }
 }
